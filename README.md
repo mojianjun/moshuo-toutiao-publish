@@ -43,13 +43,13 @@ AI 生成内容在内容平台上有两个高发扣分点：「AI 低质、批�
 | 写稿 | `references/writing-brief.md`、`references/writing-brief-hot.md` | 写手子代理任务书，含硬约束与「去 AI 味」自查清单 |
 | 机检 | `scripts/lint.mjs` | 按 `line` 自动选口径：标题、篇幅、未登记数字、时效词、导流词、时政财经医疗词、绝对化表述、AI 味词表、事实卡核对、与旧稿重合率 |
 | 盲测 | `references/redline.md` | 独立子代理的六组审题（热点稿含事实核证）与机读结论格式 |
-| 入草稿箱 | `scripts/push.mjs`（默认调用 `scripts/publish/uia-draft.ps1`） | `login` 扫码一次、`check` 看登录态、`push <稿…>` 只存草稿（自带闸门，篇间间隔 60~180 秒）、`status` 看账本、`resolve` 人工核实后解锁 |
+| 入草稿箱 | `scripts/push.mjs`（默认调用 `scripts/publish/uia-draft.ps1`，入箱后调用 `cover.py` 与 `uia-cover.ps1`） | `login` 扫码一次、`check` 看登录态、`push <稿…>` 只存草稿并自动设封面、取消「头条首发」勾选（自带闸门，篇间间隔 60~180 秒）、`status` 看账本、`resolve` 人工核实后解锁 |
 | 导出纯文本 | `scripts/export.mjs` | 不走自动化时的兜底：导出可粘贴的纯文本 |
 | 台账 | `scripts/ledger.mjs` | 追加与更新台账行，带列数与取值校验、防重复占位 |
 
 ## 快速开始
 
-依赖：Node 18 以上；入草稿箱另需 Windows、本机的 Chrome 或 Edge、`marked`（`npm install`），以及 `playwright-core`（只用于登录态与出口的只读检查，运行时按「环境变量 `PLAYWRIGHT_CORE_PATH` → 本目录 node_modules → 其它已知路径」查找）。
+依赖：Node 18 以上；入草稿箱另需 Windows、本机的 Chrome 或 Edge、`marked`（`npm install`），以及 `playwright-core`（只用于登录态与出口的只读检查，运行时按「环境变量 `PLAYWRIGHT_CORE_PATH` → 本目录 node_modules → 其它已知路径」查找）；自动设封面另需 Python 3 与 Pillow（`pip install pillow`；没有 Python 时把 `publish.cover.enabled` 设为 false，发布前手动选封面）。
 
 ```bash
 git clone https://github.com/mojianjun/moshuo-toutiao-publish.git

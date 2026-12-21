@@ -60,10 +60,29 @@ $trueCond = [System.Windows.Automation.Condition]::TrueCondition
 $winCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ClassNameProperty, 'Chrome_WidgetWin_1')
 
 function Find-ToutiaoWindow {
+  # 只认技能专用浏览器配置的进程：用户自己的 Chrome 也可能开着标题为「头条号」的窗口，按标题找会认错窗口
+  $pids = Get-SkillProfilePids
   foreach ($w in $root.FindAll([System.Windows.Automation.TreeScope]::Children, $winCond)) {
-    if ($w.Current.Name -match '头条号') { return $w }
+    if ($pids -contains $w.Current.ProcessId -and $w.Current.Name -match '头条号') { return $w }
   }
   return $null
+}
+function Get-SkillProfilePids {
+  $out = @()
+  try {
+    foreach ($p in (Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" -ErrorAction Stop)) {
+      if ($p.CommandLine -and $p.CommandLine.Contains($Profile)) { $out += [int]$p.ProcessId }
+    }
+  } catch {
+    # 取不到进程列表时返回空，调用方会按「没等到窗口」处理，不会退回到按标题认窗口
+  }
+  return ,$out
+}
+function Close-SkillWindows {
+  $pids = Get-SkillProfilePids
+  foreach ($p in (Get-Process -Name chrome -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -match '头条号' })) {
+    if ($pids -contains $p.Id) { [void]$p.CloseMainWindow() }
+  }
 }
 function Find-Element($win, [scriptblock]$test) {
   foreach ($e in $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $trueCond)) {
@@ -126,7 +145,7 @@ if ($fg -ne $h) {
   Start-Sleep -Milliseconds 900
   $fg = [UiaFg]::GetForegroundWindow()
 }
-if ($fg -ne $h) { Emit @{ status = 'pasted_failed'; message = '头条窗口没能切到前台，放弃粘贴正文（避免把内容粘到别的窗口）' }; if (-not $KeepOpen) { foreach ($p in (Get-Process -Name chrome -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -match '头条号' })) { [void]$p.CloseMainWindow() } }; exit 4 }
+if ($fg -ne $h) { Emit @{ status = 'pasted_failed'; message = '头条窗口没能切到前台，放弃粘贴正文（避免把内容粘到别的窗口）' }; if (-not $KeepOpen) { Close-SkillWindows }; exit 4 }
 if ($ClearBody) {
   [System.Windows.Forms.SendKeys]::SendWait('^a')
   Start-Sleep -Milliseconds 400
@@ -145,7 +164,7 @@ while ((Get-Date) -lt $deadline) {
   Start-Sleep -Seconds 2
 }
 if (-not $KeepOpen) {
-  foreach ($p in (Get-Process -Name chrome -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -match '头条号' })) { [void]$p.CloseMainWindow() }
+  Close-SkillWindows
 }
 if ($saved) { Emit @{ status = 'saved'; wordsShown = $last.words; message = "页面显示「$($last.status)」" }; exit 0 }
 Emit @{ status = 'timeout'; wordsShown = $last.words; message = "等待 $SaveWaitSeconds 秒没看到「草稿已保存」，最后状态「$($last.status)」" }

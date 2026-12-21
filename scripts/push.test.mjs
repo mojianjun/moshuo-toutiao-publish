@@ -15,6 +15,7 @@ import {
   resolvePublishConfig, loadPublishConfig, publishPaths, articleKey, readRedline, redlinePathFor, realDeps, DEFAULT_PUBLISH,
   parseInterval, clipboardFiles, parseResultLine, interpretUiaResult, findDraftList, toEpochMs, verifyDraftInBox,
   parseJsonObject, interpretWechatsyncAuth, interpretWechatsyncSync,
+  draftCoverState, describeCoverState, chooseCoverFile, pythonCandidates, interpretCoverGen, interpretCoverUia,
 } from './push.mjs';
 import { narrative } from './lib/text.mjs';
 
@@ -87,14 +88,19 @@ const exists = p => fs.existsSync(p);
 
 /**
  * 假依赖：记录调用次数；results 是 saveDraft 逐次返回的结果（{ throw: Error } 表示抛异常）；
- * uiaResults 是界面自动化脚本逐次返回的 { code, stdout, stderr }；verifyResults 是草稿箱核对逐次返回的 { matched, note }；
+ * uiaResults 是界面自动化脚本逐次返回的 { code, stdout, stderr }；verifyResults 是草稿箱核对逐次返回的 { matched, gid, covers, claimExclusive, note }
+ * （不写就按「命中、无封面、已声明首发」给缺省；同一篇的第二次核对即封面复核，缺省给「1 张封面、未声明首发」）；
+ * coverResults 是 cover.py 逐次返回的 { code, stdout, stderr }（缺省成功，并把封面文件真的写到 out 路径）；
+ * coverUiaResults 是 uia-cover.ps1 逐次返回的 { code, stdout, stderr }（缺省 cover_set 且首发已取消）；
  * ws 是 wechatsync 的返回 { auth: […], sync: […] }，按调用顺序各取一个。不写就取「成功」的默认返回。platform 缺省报 win32。
  */
-function makeDeps({ loginOk = true, egressOk = true, results = [], uiaResults = [], verifyResults = [], ws = {} } = {}) {
-  const log = { launch: 0, close: 0, checkLogin: 0, egress: 0, sleep: [], saveDraft: [], goto: [], uia: [], uiaFiles: [], verify: [], wechatsync: [] };
+function makeDeps({ loginOk = true, egressOk = true, results = [], uiaResults = [], verifyResults = [], coverResults = [], coverUiaResults = [], ws = {} } = {}) {
+  const log = { launch: 0, close: 0, checkLogin: 0, egress: 0, sleep: [], saveDraft: [], goto: [], uia: [], uiaFiles: [], verify: [], cover: [], coverUia: [], wechatsync: [] };
   const queue = [...results];
   const uiaQueue = [...uiaResults];
   const verifyQueue = [...verifyResults];
+  const coverQueue = [...coverResults];
+  const coverUiaQueue = [...coverUiaResults];
   const wsAuth = [...(ws.auth || [])];
   const wsSync = [...(ws.sync || [])];
   const deps = {
@@ -127,7 +133,34 @@ function makeDeps({ loginOk = true, egressOk = true, results = [], uiaResults = 
     verify: async (page, title) => {
       log.verify.push(title);
       const v = verifyQueue.shift();
-      return v === undefined ? { matched: true, note: '草稿箱共 3 条，标题精确命中' } : v;
+      if (v !== undefined) return v;
+      const n = log.verify.length;
+      const gid = '7721687608799822379';
+      // 第 1、3、… 次（入箱后的核对）：无封面、已声明首发；第 2、4、… 次（封面复核）：1 张封面、未声明首发
+      return n % 2 === 1
+        ? { matched: true, gid, covers: 0, claimExclusive: true, note: `草稿箱共 3 条，标题精确命中（草稿 ${gid}，无封面，已声明头条首发）` }
+        : { matched: true, gid, covers: 1, claimExclusive: false, note: `草稿箱共 3 条，标题精确命中（草稿 ${gid}，1 张封面，未声明头条首发）` };
+    },
+    cover: async o => {
+      log.cover.push(o);
+      const r = coverQueue.shift();
+      if (r) {
+        if (r.throw) throw r.throw;
+        return r;
+      }
+      // 真实的 cover.py 会把文件写出来：这里也写一个空文件，并把路径打到 stdout
+      fs.mkdirSync(path.dirname(o.out), { recursive: true });
+      fs.writeFileSync(o.out, 'png');
+      return { code: 0, stdout: `${o.out}\n`, stderr: '' };
+    },
+    coverUia: async o => {
+      log.coverUia.push(o);
+      const r = coverUiaQueue.shift();
+      if (r) {
+        if (r.throw) throw r.throw;
+        return r;
+      }
+      return { code: 0, stdout: `RESULT:${JSON.stringify({ status: 'cover_set', exclusiveUnchecked: o.uncheckExclusive ? true : null, message: '封面已设置（普通浏览器方式，页面显示已保存）'})}\r\n`, stderr: '' };
     },
     wechatsync: async args => {
       log.wechatsync.push(args);
@@ -274,20 +307,28 @@ test('summarize / manualTodo / formatReport：只带约定字段；待办逐稿�
     { index: 0, file: 'a.md', title: '甲', key: 'k1', status: 'draft', code: 'SAVED_VIA_API', pgcId: '1', url: 'https://mp.toutiao.com/x?pgc_id=1', screenshot: 's.png', note: '已存入', extra: '不带出去' },
     { index: 1, file: 'b.md', title: '乙', key: 'k2', status: 'uncertain', code: 'FOUND_IN_ARTICLE_LIST', pgcId: '', url: '', screenshot: '', note: '请核对' },
     { index: 2, file: 'c.md', title: '丙', key: 'k3', status: 'skipped', code: 'ALREADY_DRAFT', pgcId: '', url: '', screenshot: '', note: '已于昨天存入' },
+    { index: 3, file: 'd.md', title: '丁', key: 'k4', status: 'draft', code: 'UIA_SAVED_VERIFIED', pgcId: '', url: '', screenshot: '', note: '已存入', adapter: 'uia', cover: 'set', coverNote: '封面已设置；头条首发已取消勾选', coverFile: 'C:\\d.png', exclusiveUnchecked: true },
   ];
   const r = summarize(entries);
   assert.deepEqual(Object.keys(r), ['files', 'todo', 'exitCode']);
   assert.equal(r.exitCode, 12);
-  assert.deepEqual(Object.keys(r.files[0]), ['file', 'title', 'status', 'code', 'pgcId', 'url', 'screenshot', 'note', 'adapter']);
-  assert.equal(r.files.length, 3);
-  assert.equal(r.todo.length, 2);
-  assert.match(r.todo[0], /「甲」.*作品声明.*AI 生成.*不声明原创.*不勾「头条首发」.*72 小时.*没有封面/);
-  assert.match(r.todo[1], /「乙」结果不确定.*resolve "b\.md" --status <draft\|none> --confirmed/);
+  const FILE_KEYS = ['file', 'title', 'status', 'code', 'pgcId', 'url', 'screenshot', 'note', 'adapter', 'cover', 'coverNote', 'coverFile', 'exclusiveUnchecked'];
+  assert.deepEqual(Object.keys(r.files[0]), FILE_KEYS);
+  // 没做过后处理的条目：cover 为 skipped，其余封面字段为空
+  assert.deepEqual([r.files[0].cover, r.files[0].coverNote, r.files[0].coverFile, r.files[0].exclusiveUnchecked], ['skipped', '', '', null]);
+  assert.deepEqual([r.files[3].cover, r.files[3].coverNote, r.files[3].coverFile, r.files[3].exclusiveUnchecked], ['set', '封面已设置；头条首发已取消勾选', 'C:\\d.png', true]);
+  assert.equal(r.files.length, 4);
+  // 待办：甲（没设封面、没取消首发）三条；乙 resolve 一条；丁（封面已设、首发已取消）只有 AI 生成声明一条
+  assert.equal(r.todo.length, 5);
+  assert.match(r.todo[0], /「甲」.*作品声明.*AI 生成.*不声明原创$/);
+  assert.equal(r.todo[1], '「甲」发布前在头条号后台选一张封面');
+  assert.equal(r.todo[2], '「甲」发布前取消勾选『头条首发』（声明后 72 小时内不能在其他平台发布）');
+  assert.match(r.todo[3], /「乙」结果不确定.*resolve "b\.md" --status <draft\|none> --confirmed/);
+  assert.equal(r.todo[4], '「丁」头条发布前在「发文 → 下一步 → 高级设置 → 作品声明」选「AI 生成」；不声明原创');
   const text = formatReport(r, { root: 'R', stateFile: 'S', today: '2026-12-21' });
   assert.match(text, /【入草稿箱 2026-12-21】轨道目录：R｜账本：S/);
   assert.match(text, /1\. \[draft\]  SAVED_VIA_API  「甲」  pgc_id=1  https:\/\/mp\.toutiao\.com\/x\?pgc_id=1  已存入  截图：s\.png/);
-  assert.match(text, /3\. \[skipped\]  ALREADY_DRAFT  「丙」  已于昨天存入/);
-  assert.match(text, /发布前人工待办：\n  - 「甲」/);
+  assert.match(text, /3\. \[skipped\]  ALREADY_DRAFT  「丙」  已于昨天存入\n4\. \[draft\]  UIA_SAVED_VERIFIED  「丁」  已存入  方式：uia\n  封面：封面已设置；头条首发已取消勾选（C:\\d\.png）\n发布前人工待办：\n  - 「甲」/);
   assert.ok(text.endsWith('退出码 12'));
 });
 
@@ -540,7 +581,8 @@ test('--json：stdout 只有 { files, todo, exitCode }，files 元素只有约�
   assert.deepEqual(parsed, r.report);
   assert.equal(parsed.exitCode, 3);
   assert.deepEqual(Object.keys(parsed), ['files', 'todo', 'exitCode']);
-  assert.deepEqual(Object.keys(parsed.files[0]).sort(), ['adapter', 'code', 'file', 'note', 'pgcId', 'screenshot', 'status', 'title', 'url']);
+  assert.deepEqual(Object.keys(parsed.files[0]).sort(), ['adapter', 'code', 'cover', 'coverFile', 'coverNote', 'exclusiveUnchecked', 'file', 'note', 'pgcId', 'screenshot', 'status', 'title', 'url']);
+  assert.deepEqual([parsed.files[0].cover, parsed.files[0].coverNote, parsed.files[0].exclusiveUnchecked], ['skipped', '', null], 'builtin 不做封面后处理');
   assert.equal(parsed.files[0].file, a);
   assert.equal(parsed.files[0].title, 'a');
   assert.ok(c.errText().includes('可入箱 1 篇'), '过程日志在 stderr');
@@ -739,13 +781,15 @@ test('真实机检：合规稿放行进入入箱；轨道 config.json 的机检�
 });
 
 // ========== C. 配置与纯函数：三种入箱方式 ==========
-test('配置：缺省 adapter 是 uia，uia 子段补缺省值；adapter 取值非法、uia 子段类型不对都抛中文错误；parseInterval', () => {
+test('配置：缺省 adapter 是 uia，uia / cover 子段补缺省值；adapter 取值非法、uia / cover 子段类型不对都抛中文错误；parseInterval', () => {
   const dflt = resolvePublishConfig(undefined);
   assert.equal(dflt.adapter, 'uia');
   assert.deepEqual(dflt.uia, { chromePath: '', loadWaitSeconds: 60, saveWaitSeconds: 90, verifyAfterSeconds: 6 });
+  assert.deepEqual(dflt.cover, { enabled: true, python: '', width: 1080, height: 566, brand: '莫说科技', uncheckExclusive: true });
   const c = resolvePublishConfig({ adapter: 'wechatsync', uia: { chromePath: '~/chrome.exe', loadWaitSeconds: 30, verifyAfterSeconds: 0 } });
   assert.equal(c.adapter, 'wechatsync');
   assert.deepEqual(c.uia, { chromePath: '~/chrome.exe', loadWaitSeconds: 30, saveWaitSeconds: 90, verifyAfterSeconds: 0 });
+  assert.deepEqual(resolvePublishConfig({ cover: { python: '~/py/python.exe', width: 720, uncheckExclusive: false } }).cover, { enabled: true, python: '~/py/python.exe', width: 720, height: 566, brand: '莫说科技', uncheckExclusive: false });
   const bad = [
     [{ adapter: 'playwright' }, /publish\.adapter 只能是 uia、wechatsync、builtin 之一，现在是 "playwright"/],
     [{ adapter: 'UIA' }, /publish\.adapter 只能是 uia、wechatsync、builtin 之一/],
@@ -756,6 +800,14 @@ test('配置：缺省 adapter 是 uia，uia 子段补缺省值；adapter 取值�
     [{ uia: { loadWaitSeconds: 0 } }, /publish\.uia\.loadWaitSeconds 必须是正整数/],
     [{ uia: { saveWaitSeconds: 2.5 } }, /publish\.uia\.saveWaitSeconds 必须是正整数/],
     [{ uia: { verifyAfterSeconds: -1 } }, /publish\.uia\.verifyAfterSeconds 必须是非负整数/],
+    [{ cover: [] }, /publish\.cover 必须是对象/],
+    [{ cover: { enabled: 'yes' } }, /publish\.cover\.enabled 必须是布尔值/],
+    [{ cover: { python: 3 } }, /publish\.cover\.python 必须是字符串/],
+    [{ cover: { brand: null } }, /publish\.cover\.brand 必须是字符串/],
+    [{ cover: { width: 0 } }, /publish\.cover\.width 必须是正整数/],
+    [{ cover: { height: 566.5 } }, /publish\.cover\.height 必须是正整数/],
+    [{ cover: { uncheckExclusive: 0 } }, /publish\.cover\.uncheckExclusive 必须是布尔值/],
+    [{ cover: { pythn: 'x' } }, /publish\.cover\.pythn 是不认识的字段/],
   ];
   for (const [raw, re] of bad) assert.throws(() => resolvePublishConfig(raw), re, JSON.stringify(raw));
   assert.deepEqual(parseInterval('60-180'), { minMs: 60000, maxMs: 180000 });
@@ -763,6 +815,8 @@ test('配置：缺省 adapter 是 uia，uia 子段补缺省值；adapter 取值�
   // loadPublishConfig 把 uia.chromePath 的 ~ 展开
   const root = makeTrack('cfg-uia', { publish: { adapter: 'uia', uia: { chromePath: '~/chrome.exe' } } });
   assert.equal(loadPublishConfig(root).uia.chromePath, path.join(os.homedir(), 'chrome.exe'));
+  assert.equal(loadPublishConfig(root).cover.python, '');
+  assert.equal(loadPublishConfig(makeTrack('cfg-cover', { publish: { cover: { python: '~/py/python.exe' } } })).cover.python, path.join(os.homedir(), 'py', 'python.exe'), 'cover.python 的 ~ 也展开');
 });
 
 test('interpretUiaResult：按退出码与 RESULT.status 映射；没有 RESULT 行、被中止、启动失败；带 BOM 也能解析', () => {
@@ -817,20 +871,31 @@ test('findDraftList / toEpochMs / parseJsonObject / parseResultLine / clipboardF
   assert.deepEqual(clipboardFiles('E:\\稿\\A01.md'), { htmlFile: 'E:\\稿\\A01.clipboard.html', textFile: 'E:\\稿\\A01.clipboard.txt' });
 });
 
-test('verifyDraftInBox（真实只读核对 + 假页面）：标题精确命中、未命中、同名旧稿、跳到登录页、接口没返回 draft_list', async () => {
+test('verifyDraftInBox（真实只读核对 + 假页面）：标题精确命中并带 gid / covers / claimExclusive、未命中、同名旧稿、跳到登录页、接口没返回 draft_list', async () => {
   const EDITOR = 'https://mp.toutiao.com/profile_v4/graphic/publish';
   const now = Date.parse('2026-12-21T06:00:00Z');
   let evalArgs = null;
   const mkPage = (res, url = EDITOR) => ({ url: () => url, goto: async () => {}, evaluate: async (fn, arg) => { evalArgs = arg; return res; } });
   const recent = Math.floor(now / 1000) - 30;
-  const hit = await verifyDraftInBox(mkPage({ code: 0, data: { draft_list: [{ title: '把习惯交给环境', update_time: recent }, { title: '别的', update_time: recent }] } }), '把习惯交给环境', { now: () => now });
-  assert.deepEqual([hit.matched, hit.count], [true, 2]);
-  assert.match(hit.note, /标题精确命中/);
+  const draft = (o = {}) => ({ gid: '7721687608799822379', title: '把习惯交给环境', update_time: recent, is_exclusive: true, graphic_extra: '{"pgc_feed_covers":"[]"}', ...o });
+  const hit = await verifyDraftInBox(mkPage({ code: 0, data: { draft_list: [draft(), { title: '别的', update_time: recent }] } }), '把习惯交给环境', { now: () => now });
+  assert.deepEqual([hit.matched, hit.count, hit.gid, hit.covers, hit.claimExclusive], [true, 2, '7721687608799822379', 0, true]);
+  assert.match(hit.note, /草稿箱共 2 条，标题精确命中（草稿 7721687608799822379，无封面，已声明头条首发，更新于 /);
+  // 有封面、未声明首发
+  const withCover = await verifyDraftInBox(mkPage({ data: { draft_list: [draft({ is_exclusive: false, graphic_extra: JSON.stringify({ pgc_feed_covers: JSON.stringify([{ url: 'https://p3.toutiaoimg.com/a.png' }, { url: 'https://p3.toutiaoimg.com/b.png' }]) }) })] } }), '把习惯交给环境', { now: () => now });
+  assert.deepEqual([withCover.covers, withCover.claimExclusive], [2, false]);
+  assert.match(withCover.note, /（草稿 7721687608799822379，2 张封面，未声明头条首发，更新于 /);
+  // 字段缺失或解析失败：按未知（null），不抛错
+  const unknown = await verifyDraftInBox(mkPage({ data: { draft_list: [draft({ is_exclusive: undefined, graphic_extra: 'not json' })] } }), '把习惯交给环境', { now: () => now });
+  assert.deepEqual([unknown.matched, unknown.covers, unknown.claimExclusive], [true, null, null]);
+  assert.match(unknown.note, /封面状态未知，头条首发状态未知/);
   assert.equal(evalArgs, 'https://mp.toutiao.com/mp/agw/creator_center/draft_list?type=2&count=50&app_id=1231', '调的是草稿箱列表接口');
   // 标题两侧空白不参与匹配
   assert.equal((await verifyDraftInBox(mkPage({ data: { draft_list: [{ title: ' 把习惯交给环境 ' }] } }), '把习惯交给环境', { now: () => now })).matched, true);
+  assert.deepEqual([draftCoverState({ title: ' 把习惯交给环境 ' }).covers, draftCoverState(null).gid], [null, '']);
   const miss = await verifyDraftInBox(mkPage({ data: { draft_list: [{ title: '把习惯交给环境（二）', update_time: recent }] } }), '把习惯交给环境', { now: () => now });
   assert.deepEqual([miss.matched, miss.count], [false, 1]);
+  assert.deepEqual([miss.gid, miss.covers, miss.claimExclusive], ['', null, null], '没命中的条目不带草稿信息');
   assert.match(miss.note, /没有标题为「把习惯交给环境」的草稿/);
   const stale = await verifyDraftInBox(mkPage({ data: { draft_list: [{ title: '把习惯交给环境', update_time: recent - 3600 }] } }), '把习惯交给环境', { now: () => now });
   assert.deepEqual([stale.matched, stale.count], [false, 1]);
@@ -843,6 +908,63 @@ test('verifyDraftInBox（真实只读核对 + 假页面）：标题精确命中�
   const none = await verifyDraftInBox(mkPage({ message: 'error', code: 1 }), 'x', { now: () => now });
   assert.equal(none.matched, false);
   assert.match(none.note, /没有返回 draft_list/);
+});
+
+test('draftCoverState / describeCoverState：两层 JSON 字符串解析封面数；is_exclusive 的布尔 / 0-1 / 字符串取值；解析失败按未知', () => {
+  const covers = n => JSON.stringify({ pgc_feed_covers: JSON.stringify(Array.from({ length: n }, (_, i) => ({ url: `https://x/${i}.png` }))) });
+  assert.deepEqual(draftCoverState({ gid: 123, is_exclusive: 1, graphic_extra: covers(3) }), { gid: '123', covers: 3, claimExclusive: true });
+  assert.deepEqual(draftCoverState({ gid: '9', is_exclusive: '0', graphic_extra: covers(0) }), { gid: '9', covers: 0, claimExclusive: false });
+  assert.deepEqual(draftCoverState({ gid: '9', is_exclusive: 'true', graphic_extra: { pgc_feed_covers: '[]' } }), { gid: '9', covers: 0, claimExclusive: true });
+  assert.deepEqual(draftCoverState({ gid: '9', is_exclusive: false, graphic_extra: { pgc_feed_covers: ['https://x/1.png'] } }), { gid: '9', covers: 1, claimExclusive: false });
+  assert.deepEqual(draftCoverState({ gid: '9', is_exclusive: 'maybe', graphic_extra: '{"pgc_feed_covers":"[{"}' }), { gid: '9', covers: null, claimExclusive: null }, '内层不是合法 JSON → 未知');
+  assert.deepEqual(draftCoverState({ gid: '9', is_exclusive: true }), { gid: '9', covers: null, claimExclusive: true }, '没有 graphic_extra → 封面未知');
+  assert.deepEqual(draftCoverState('x'), { gid: '', covers: null, claimExclusive: null });
+  assert.equal(describeCoverState({ gid: '7721687608799822379', covers: 0, claimExclusive: true }), '草稿 7721687608799822379，无封面，已声明头条首发');
+  assert.equal(describeCoverState({ gid: '', covers: 2, claimExclusive: false }), '2 张封面，未声明头条首发');
+  assert.equal(describeCoverState({ gid: '1', covers: null, claimExclusive: null }), '草稿 1，封面状态未知，头条首发状态未知');
+});
+
+test('chooseCoverFile / pythonCandidates：数据目录含中文改用临时目录，仍含中文就不做；解释器查找顺序', () => {
+  const plain = chooseCoverFile('C:\\data', 'abc123');
+  assert.deepEqual(plain, { file: path.join('C:\\data', 'cover', 'abc123.png'), fallback: false, reason: '' });
+  const tmp = path.join(os.tmpdir(), 'moshuo-toutiao-publish-cover-abc123.png');
+  const cn = chooseCoverFile('E:\\莫说科技\\data', 'abc123');
+  assert.deepEqual(cn, { file: tmp, fallback: true, reason: '' });
+  // 临时目录本身含中文（或内容键含中文）：仍不行就不做，并说明原因
+  const none = chooseCoverFile('E:\\莫说科技', 'k1', { tmpdir: () => 'D:\\临时' });
+  assert.equal(none.file, '');
+  assert.match(none.reason, /封面路径含非英文字符.*E:\\莫说科技\\cover\\k1\.png；D:\\临时\\moshuo-toutiao-publish-cover-k1\.png/);
+  assert.deepEqual(pythonCandidates('', { PYTHON: '' }), [['python'], ['py', '-3']]);
+  assert.deepEqual(pythonCandidates('', { PYTHON: 'D:\\py\\python.exe' }), [['D:\\py\\python.exe'], ['python'], ['py', '-3']]);
+  assert.deepEqual(pythonCandidates('C:\\venv\\python.exe', { PYTHON: 'D:\\py\\python.exe' }), [['C:\\venv\\python.exe'], ['D:\\py\\python.exe'], ['python'], ['py', '-3']], '配置优先于环境变量');
+});
+
+test('interpretCoverGen / interpretCoverUia：python 与设封面脚本的输出解读', () => {
+  const out = path.join(TMP, 'cover-x.png');
+  fs.mkdirSync(path.dirname(out), { recursive: true });
+  fs.writeFileSync(out, 'png');
+  assert.deepEqual(interpretCoverGen({ code: 0, stdout: `${out}\n`, stderr: '' }, out), { ok: true, file: out, note: '' });
+  assert.equal(interpretCoverGen({ code: 0, stdout: '别的东西\n', stderr: '' }, out).file, out, 'stdout 不是路径时退而求其次用 --out');
+  const miss = interpretCoverGen({ code: 0, stdout: '', stderr: '' }, path.join(TMP, 'nope.png'));
+  assert.deepEqual([miss.ok, miss.note], [false, `生成封面失败：脚本退出码 0 但没有找到封面文件（${path.join(TMP, 'nope.png')}）`]);
+  assert.match(interpretCoverGen({ code: 1, stdout: '', stderr: "ModuleNotFoundError: No module named 'PIL'" }, out).note, /^生成封面失败（退出码 1）：.*No module named 'PIL'/);
+  assert.match(interpretCoverGen({ code: null, signal: 'SIGTERM', stdout: '', stderr: '' }, out).note, /被中止（SIGTERM）/);
+  assert.match(interpretCoverGen({ code: null, error: 'spawnSync python ENOENT', stdout: '', stderr: '' }, out).note, /^没有找到可用的 Python（spawnSync python ENOENT）；.*publish\.cover\.python/);
+
+  const R = (code, obj, extra = {}) => ({ code, stdout: `RESULT:${JSON.stringify(obj)}\r\n`, stderr: '', ...extra });
+  assert.deepEqual(interpretCoverUia(R(0, { status: 'cover_set', exclusiveUnchecked: true, message: '封面已设置；头条首发已取消勾选' })), { cover: 'set', exclusiveUnchecked: true, note: '' });
+  assert.deepEqual(interpretCoverUia(R(0, { status: 'cover_set', exclusiveUnchecked: false, message: 'x' }), { uncheckExclusive: false }), { cover: 'set', exclusiveUnchecked: null, note: '' }, '没传 -UncheckExclusive 时不看首发');
+  assert.deepEqual(interpretCoverUia(R(0, { status: 'cover_set', exclusiveUnchecked: null, message: '封面已设置；没找到「头条首发」勾选框' })), { cover: 'set', exclusiveUnchecked: null, note: '头条首发未能取消勾选（封面已设置；没找到「头条首发」勾选框）' });
+  const failed = interpretCoverUia(R(6, { status: 'cover_failed', exclusiveUnchecked: null, message: '封面区没有出现「编辑 / 替换」，封面可能没设上' }));
+  assert.deepEqual([failed.cover, failed.exclusiveUnchecked], ['failed', null]);
+  assert.equal(failed.note, '设封面脚本失败（封面没设上）：脚本 status=cover_failed，退出码 6：封面区没有出现「编辑 / 替换」，封面可能没设上');
+  assert.match(interpretCoverUia(R(3, { status: 'error', exclusiveUnchecked: null, message: '没等到头条号窗口' })).note, /^设封面脚本失败（没等到窗口或页面元素（锁屏时也会这样））：脚本 status=error，退出码 3：没等到头条号窗口/);
+  assert.match(interpretCoverUia(R(5, { status: 'upload_failed', exclusiveUnchecked: null, message: '上传后没出现缩略图' })).note, /（上传失败）：脚本 status=upload_failed，退出码 5/);
+  assert.match(interpretCoverUia(R(4, { status: 'dialog_missing', exclusiveUnchecked: null, message: '文件框没出现' })).note, /（文件框没出现或没关）：脚本 status=dialog_missing/);
+  assert.match(interpretCoverUia(R(7, { status: 'cover_set', exclusiveUnchecked: false, message: '取消失败' })).note, /^头条首发未能取消勾选（取消失败）$/, '退出码 7 但 status=cover_set：封面已设上，只是首发没取消');
+  assert.match(interpretCoverUia({ code: 1, stdout: '', stderr: 'x' }).note, /没有输出 RESULT 行（退出码 1）：x/);
+  assert.match(interpretCoverUia({ code: null, error: 'spawnSync powershell.exe ENOENT', stdout: '', stderr: '' }).note, /无法启动 powershell\.exe/);
+  assert.match(interpretCoverUia({ code: null, signal: 'SIGTERM', stdout: '', stderr: '' }).note, /被中止（SIGTERM）/);
 });
 
 test('interpretWechatsyncAuth / interpretWechatsyncSync：按本机 1.2.0 的输出结构判定', () => {
@@ -879,7 +1001,7 @@ test('interpretWechatsyncAuth / interpretWechatsyncSync：按本机 1.2.0 的输
 });
 
 // ========== D. 入箱方式 uia（缺省）：命令行全流程（假依赖） ==========
-test('uia（缺省方式）：两篇都 saved 且草稿箱核对命中 → draft / UIA_SAVED_VERIFIED，退出码 0，账本两条；预检一次 + 每篇核对一次只读浏览器；篇间等待落在 intervalSeconds 内；临时文件已删', async () => {
+test('uia（缺省方式）：两篇都 saved 且草稿箱核对命中 → draft / UIA_SAVED_VERIFIED，退出码 0，账本两条；预检一次 + 每篇核对与封面复核各一次只读浏览器；篇间等待落在 intervalSeconds 内；临时文件已删', async () => {
   const root = makeTrack('uia-ok', { publish: { adapter: undefined, intervalSeconds: '10-20', uia: { verifyAfterSeconds: 3 } } });
   assert.equal(loadPublishConfig(root).adapter, 'uia', '配置里不写 adapter 就是 uia');
   const a = writeDraft(root, 'a', { title: '稿件甲' });
@@ -889,7 +1011,9 @@ test('uia（缺省方式）：两篇都 saved 且草稿箱核对命中 → draft
   const r = await run([a, b], c.io, deps);
   assert.equal(r.exitCode, 0, c.errText());
   assert.deepEqual(r.report.files.map(f => [f.status, f.code, f.adapter, f.pgcId, f.url]), [['draft', 'UIA_SAVED_VERIFIED', 'uia', '', ''], ['draft', 'UIA_SAVED_VERIFIED', 'uia', '', '']]);
-  assert.match(r.report.files[0].note, /^普通浏览器方式入箱，草稿箱只读核对命中（页面显示「草稿已保存」，编辑器显示 1300 字；草稿箱共 3 条，标题精确命中）；草稿无封面/);
+  assert.match(r.report.files[0].note, /^普通浏览器方式入箱，草稿箱只读核对命中（页面显示「草稿已保存」，编辑器显示 1300 字；草稿箱共 3 条，标题精确命中（草稿 7721687608799822379，无封面，已声明头条首发））；封面已设置；头条首发已取消勾选$/);
+  assert.deepEqual([r.report.files[0].cover, r.report.files[0].coverNote, r.report.files[0].exclusiveUnchecked], ['set', '封面已设置；头条首发已取消勾选', true]);
+  assert.equal(r.report.files[0].coverFile, path.join(root, 'data', 'cover', `${articleKey(fs.readFileSync(a, 'utf8'))}.png`));
   // 传给脚本的参数与临时文件
   assert.deepEqual(log.uia.map(o => o.title), ['稿件甲', '稿件乙']);
   assert.equal(log.uia[0].profileDir, path.join(root, 'profile'), 'Profile 传技能的配置目录（登录态在这里）');
@@ -904,14 +1028,14 @@ test('uia（缺省方式）：两篇都 saved 且草稿箱核对命中 → draft
   assert.ok(!log.uiaFiles[0].html.includes('<h1'), 'html 不带 H1（标题单独填）');
   assert.ok(SENTENCES.some(s => log.uiaFiles[0].text.includes(s)));
   assert.ok(!log.uiaFiles[0].text.includes('<p>'), 'txt 是纯文本');
-  // 等待：每篇核对前等 verifyAfterSeconds（3 秒），篇间一次 15 秒（10-20 的中点，rand=0.5），最后一篇不等
-  assert.deepEqual(log.sleep, [3000, 15000, 3000]);
-  // 浏览器：预检 1 次 + 每篇核对 1 次，都关掉了；内置接口路线没被调用
-  assert.equal(log.launch, 3);
-  assert.equal(log.close, 3);
+  // 等待：每篇核对前等 verifyAfterSeconds（3 秒）、封面复核前等 6 秒，篇间一次 15 秒（10-20 的中点，rand=0.5），最后一篇不等
+  assert.deepEqual(log.sleep, [3000, 6000, 15000, 3000, 6000]);
+  // 浏览器：预检 1 次 + 每篇核对 1 次 + 每篇封面复核 1 次，都关掉了；内置接口路线没被调用
+  assert.equal(log.launch, 5);
+  assert.equal(log.close, 5);
   assert.equal(log.checkLogin, 1);
   assert.equal(log.egress, 1);
-  assert.deepEqual(log.verify, ['稿件甲', '稿件乙']);
+  assert.deepEqual(log.verify, ['稿件甲', '稿件甲', '稿件乙', '稿件乙']);
   assert.equal(log.saveDraft.length, 0);
   // 账本
   const st = readLedger(root);
@@ -925,8 +1049,11 @@ test('uia（缺省方式）：两篇都 saved 且草稿箱核对命中 → draft
   // 人读报告带方式名与待办
   const text = c.outText();
   assert.match(text, /1\. \[draft\]  UIA_SAVED_VERIFIED  「稿件甲」[\s\S]*?方式：uia\n/);
+  assert.match(text, /方式：uia\n  封面：封面已设置；头条首发已取消勾选（.*cover\\[0-9a-f]{16}\.png）\n2\. /);
   assert.match(text, /2\. \[draft\]  UIA_SAVED_VERIFIED  「稿件乙」[\s\S]*?方式：uia\n/);
   assert.match(text, /发布前人工待办：\n  - 「稿件甲」/);
+  assert.equal(r.report.todo.length, 2, '封面已设、首发已取消：待办只有 AI 生成声明');
+  assert.ok(r.report.todo.every(t => /AI 生成/.test(t) && !/封面|头条首发/.test(t)));
   assert.ok(text.endsWith('退出码 0'));
 });
 
@@ -937,7 +1064,7 @@ test('uia：--json 的 files 每项带 adapter；过程日志写明方式', asyn
   const c = capture();
   const r = await run([a, '--json'], c.io, deps);
   assert.equal(r.exitCode, 0);
-  assert.deepEqual(Object.keys(r.report.files[0]).sort(), ['adapter', 'code', 'file', 'note', 'pgcId', 'screenshot', 'status', 'title', 'url']);
+  assert.deepEqual(Object.keys(r.report.files[0]).sort(), ['adapter', 'code', 'cover', 'coverFile', 'coverNote', 'exclusiveUnchecked', 'file', 'note', 'pgcId', 'screenshot', 'status', 'title', 'url']);
   assert.equal(JSON.parse(c.outText()).files[0].adapter, 'uia');
   assert.match(c.errText(), /可入箱 1 篇，方式 uia/);
   assert.ok(!c.outText().includes('可入箱'));
@@ -1009,7 +1136,7 @@ test('uia：脚本第一次超时（退出码 5），草稿箱预核对已命中
   assert.deepEqual(r.report.files.map(f => [f.status, f.code]), [['draft', 'UIA_SAVED_VERIFIED']]);
   assert.match(r.report.files[0].note, /第一次页面没出现保存状态.*核对：草稿箱共 3 条，标题精确命中/);
   assert.equal(log.uia.length, 1, '草稿箱里已经有了，不再粘一遍');
-  assert.equal(log.verify.length, 1);
+  assert.equal(log.verify.length, 2, '预核对一次 + 封面复核一次');
   assert.ok(!exists(path.join(root, 'drafts', 'a.clipboard.txt')), '成功后临时文件已删');
 });
 
@@ -1101,7 +1228,7 @@ test('uia：正文含 <img> → 在启动入箱脚本之前拒存 IMAGE_IN_BODY�
   assert.ok(!exists(path.join(root, 'drafts', 'a.clipboard.html')));
 });
 
-test('uia：核对浏览器起不来 → 等 3 秒重试一次；重试成功照常核对；两次都失败记 uncertain / UIA_SAVED_UNVERIFIED', async () => {
+test('uia：核对浏览器起不来 → 等 3 秒重试一次；重试成功照常核对；两次都失败记 uncertain / UIA_SAVED_UNVERIFIED；封面复核起不来 → cover failed', async () => {
   const root = makeTrack('uia-verify-launch', { publish: { adapter: 'uia', uia: { verifyAfterSeconds: 0 } } });
   const a = writeDraft(root, 'a');
   const { deps, log } = makeDeps();
@@ -1110,9 +1237,10 @@ test('uia：核对浏览器起不来 → 等 3 秒重试一次；重试成功照
   deps.launch = async cfg => { n += 1; if (n === 2) throw new Error('Target closed'); return baseLaunch(cfg); };
   let r = await run([a, '--json'], capture().io, deps);
   assert.equal(r.exitCode, 0, '预检是第 1 次，核对第 2 次失败、第 3 次成功');
-  assert.equal(log.launch, 2, '成功的启动记 2 次（预检 + 重试后的核对）');
-  assert.deepEqual(log.sleep, [0, 3000]);
-  assert.deepEqual(log.verify, ['a']);
+  assert.equal(log.launch, 3, '成功的启动记 3 次（预检 + 重试后的核对 + 封面复核）');
+  assert.deepEqual(log.sleep, [0, 3000, 6000]);
+  assert.deepEqual(log.verify, ['a', 'a']);
+  assert.equal(r.report.files[0].cover, 'set');
   // 两次都起不来：页面显示已保存但没核对成 → uncertain
   const b = writeDraft(root, 'b');
   const d2 = makeDeps();
@@ -1124,6 +1252,18 @@ test('uia：核对浏览器起不来 → 等 3 秒重试一次；重试成功照
   assert.deepEqual([r.report.files[0].status, r.report.files[0].code], ['uncertain', 'UIA_SAVED_UNVERIFIED']);
   assert.match(r.report.files[0].note, /只读核对没做成（未找到 playwright-core）/);
   assert.equal(d2.log.close, 1, '只关掉预检那一次');
+  // 入箱核对成功、但封面复核的浏览器两次都起不来：稿件仍是 draft，封面按 failed 记并说明原因
+  const root2 = makeTrack('uia-cover-launch', { publish: { adapter: 'uia', uia: { verifyAfterSeconds: 0 } } });
+  const b2 = writeDraft(root2, 'b');
+  const d3 = makeDeps();
+  const base3 = d3.deps.launch;
+  let m3 = 0;
+  d3.deps.launch = async cfg => { m3 += 1; if (m3 >= 3) throw new Error('未找到 playwright-core'); return base3(cfg); };
+  r = await run([b2, '--json'], capture().io, d3.deps);
+  assert.equal(r.exitCode, 0, '封面成败不改退出码');
+  assert.deepEqual([r.report.files[0].status, r.report.files[0].code, r.report.files[0].cover], ['draft', 'UIA_SAVED_VERIFIED', 'failed']);
+  assert.match(r.report.files[0].coverNote, /^封面未设置：脚本报告已设置，但复核没做成（未找到 playwright-core）$/);
+  assert.equal(d3.log.coverUia.length, 1, '复核之前设封面脚本已经调过');
 });
 
 test('uia：uia.chromePath 配了就传给脚本，没配用顶层 chromePath 兜底；loadWait / saveWait 透传', async () => {
@@ -1135,11 +1275,250 @@ test('uia：uia.chromePath 配了就传给脚本，没配用顶层 chromePath �
   assert.equal(log.uia[0].loadWaitSeconds, 20);
   assert.equal(log.uia[0].saveWaitSeconds, 30);
   assert.equal(log.sleep[0], 6000, 'verifyAfterSeconds 缺省 6 秒');
+  assert.equal(log.sleep[1], 6000, '封面复核前也等 6 秒');
   const root2 = makeTrack('uia-chrome-2', { publish: { adapter: 'uia', uia: { chromePath: '~/uia-chrome.exe' } } });
   const b = writeDraft(root2, 'a');
   const d2 = makeDeps();
   await run([b, '--json'], capture().io, d2.deps);
   assert.equal(d2.log.uia[0].chromePath, path.join(os.homedir(), 'uia-chrome.exe'));
+});
+
+// ========== D2. 入箱方式 uia：封面后处理（假依赖） ==========
+const NO_COVER = (gid = '7721687608799822379') => ({ matched: true, gid, covers: 0, claimExclusive: true, note: `草稿箱共 3 条，标题精确命中（草稿 ${gid}，无封面，已声明头条首发）` });
+const HAS_COVER = (o = {}) => ({ matched: true, gid: '7721687608799822379', covers: 1, claimExclusive: false, note: `草稿箱共 3 条，标题精确命中（草稿 7721687608799822379，1 张封面，${o.claimExclusive === true ? '已声明头条首发' : '未声明头条首发'}）`, ...o });
+const coverScript = (status, code, exclusiveUnchecked = null, message = 'x') => ({ code, stdout: `RESULT:${JSON.stringify({ status, exclusiveUnchecked, message })}\r\n`, stderr: '' });
+const COVER_TODO = '发布前在头条号后台选一张封面';
+const EXCLUSIVE_TODO = /发布前取消勾选『头条首发』/;
+
+test('封面成功全流程：python 成功 → 脚本 cover_set → 复核 1 张封面且未声明首发 → cover set；退出码与稿件结论不变；待办不加封面那条；账本 note 含「封面已设置」', async () => {
+  const root = makeTrack('cover-ok', { publish: { adapter: 'uia', cover: { brand: '莫说', width: 800, height: 418 } } });
+  const a = writeDraft(root, 'a', { title: '稿件甲' });
+  const { deps, log } = makeDeps();
+  const c = capture();
+  const r = await run([a, '--json'], c.io, deps);
+  assert.equal(r.exitCode, 0, c.errText());
+  const f = r.report.files[0];
+  assert.deepEqual([f.status, f.code, f.adapter], ['draft', 'UIA_SAVED_VERIFIED', 'uia']);
+  assert.deepEqual([f.cover, f.coverNote, f.exclusiveUnchecked], ['set', '封面已设置；头条首发已取消勾选', true]);
+  const coverFile = path.join(root, 'data', 'cover', `${articleKey(fs.readFileSync(a, 'utf8'))}.png`);
+  assert.equal(f.coverFile, coverFile);
+  assert.match(f.note, /草稿箱只读核对命中.*已声明头条首发）+；封面已设置；头条首发已取消勾选$/);
+  // 调 python：标题、输出路径、品牌、尺寸按配置
+  assert.equal(log.cover.length, 1);
+  assert.deepEqual([log.cover[0].title, log.cover[0].out, log.cover[0].brand, log.cover[0].width, log.cover[0].height], ['稿件甲', coverFile, '莫说', 800, 418]);
+  // 调脚本：草稿编号来自核对结果，传了取消首发
+  assert.deepEqual([log.coverUia[0].gid, log.coverUia[0].coverFile, log.coverUia[0].uncheckExclusive, log.coverUia[0].script], ['7721687608799822379', coverFile, true, path.join(HERE, 'publish', 'uia-cover.ps1')]);
+  assert.deepEqual(log.verify, ['稿件甲', '稿件甲'], '入箱核对一次 + 封面复核一次');
+  assert.deepEqual(log.sleep, [6000, 6000], '除复核前的 6 秒没有别的等待');
+  // 待办只有 AI 生成声明；账本 note 带「封面已设置」；过程日志
+  assert.equal(r.report.todo.length, 1);
+  assert.match(r.report.todo[0], /AI 生成/);
+  assert.ok(!r.report.todo.some(t => /封面|头条首发/.test(t)));
+  const rec = Object.values(readLedger(root).articles)[0].platforms.toutiao;
+  assert.deepEqual([rec.status, rec.adapterStatus], ['draft', 'UIA_SAVED_VERIFIED']);
+  assert.match(rec.note, /封面已设置；头条首发已取消勾选$/);
+  assert.match(c.errText(), /生成封面：.*cover\\[0-9a-f]{16}\.png/);
+  assert.match(c.errText(), /给草稿 7721687608799822379 设封面并取消勾选「头条首发」/);
+  assert.match(c.errText(), /封面复核：封面已设置；头条首发已取消勾选/);
+  // 再跑同一篇：账本已记 draft → ALREADY_DRAFT，不会再调 python 与脚本
+  const again = makeDeps();
+  const r2 = await run([a, '--json'], capture().io, again.deps);
+  assert.equal(r2.report.files[0].code, 'ALREADY_DRAFT');
+  assert.equal(again.log.cover.length, 0);
+  assert.equal(again.log.coverUia.length, 0);
+});
+
+test('封面已存在则不重复生成（不调 python），照常调脚本设封面', async () => {
+  const root = makeTrack('cover-exists', { publish: { adapter: 'uia' } });
+  const a = writeDraft(root, 'a');
+  const coverFile = path.join(root, 'data', 'cover', `${articleKey(fs.readFileSync(a, 'utf8'))}.png`);
+  fs.mkdirSync(path.dirname(coverFile), { recursive: true });
+  fs.writeFileSync(coverFile, 'png');
+  const { deps, log } = makeDeps();
+  const c = capture();
+  const r = await run([a, '--json'], c.io, deps);
+  assert.equal(r.report.files[0].cover, 'set');
+  assert.equal(log.cover.length, 0);
+  assert.equal(log.coverUia.length, 1);
+  assert.match(c.errText(), /封面已存在，不重复生成/);
+});
+
+test('cover.enabled=false：不调 python、不调脚本、不做复核；cover 为 skipped，待办加选封面与取消首发', async () => {
+  const root = makeTrack('cover-off', { publish: { adapter: 'uia', cover: { enabled: false } } });
+  const a = writeDraft(root, 'a');
+  const { deps, log } = makeDeps();
+  const r = await run([a, '--json'], capture().io, deps);
+  assert.equal(r.exitCode, 0);
+  const f = r.report.files[0];
+  assert.deepEqual([f.status, f.code], ['draft', 'UIA_SAVED_VERIFIED']);
+  assert.deepEqual([f.cover, f.coverNote, f.coverFile, f.exclusiveUnchecked], ['skipped', '草稿无封面，发布前在后台选一张（封面后处理已关闭：publish.cover.enabled 为 false）', '', null]);
+  assert.match(f.note, /已声明头条首发）+；草稿无封面，发布前在后台选一张/);
+  assert.equal(log.cover.length, 0);
+  assert.equal(log.coverUia.length, 0);
+  assert.deepEqual(log.verify, ['a']);
+  assert.deepEqual(log.sleep, [6000]);
+  assert.ok(r.report.todo.some(t => t.includes(COVER_TODO)));
+  assert.ok(r.report.todo.some(t => EXCLUSIVE_TODO.test(t)));
+});
+
+test('python 抛错或非 0 → cover failed、待办加选封面那条、稿件仍 draft 退出码不变、不调设封面脚本', async () => {
+  const cases = [
+    ['cover-py-throw', [{ throw: new Error('EPIPE') }], /生成封面时执行异常：EPIPE/],
+    ['cover-py-exit', [{ code: 1, stdout: '', stderr: "ModuleNotFoundError: No module named 'PIL'" }], /生成封面失败（退出码 1）：.*No module named 'PIL'/],
+    ['cover-py-enoent', [{ code: null, error: 'spawnSync python ENOENT', stdout: '', stderr: '' }], /没有找到可用的 Python（spawnSync python ENOENT）/],
+  ];
+  for (const [name, coverResults, re] of cases) {
+    const root = makeTrack(name, { publish: { adapter: 'uia' } });
+    const a = writeDraft(root, 'a');
+    const { deps, log } = makeDeps({ coverResults });
+    const r = await run([a, '--json'], capture().io, deps);
+    assert.equal(r.exitCode, 0, name);
+    const f = r.report.files[0];
+    assert.deepEqual([f.status, f.code, f.cover], ['draft', 'UIA_SAVED_VERIFIED', 'failed'], name);
+    assert.match(f.coverNote, new RegExp(`^封面未设置：${re.source}`), name);
+    assert.deepEqual([f.coverFile, f.exclusiveUnchecked], ['', null]);
+    assert.match(f.note, /；封面未设置：/);
+    assert.equal(log.coverUia.length, 0, '封面没生成就不调脚本');
+    assert.deepEqual(log.verify, ['a'], '也不做复核');
+    assert.ok(r.report.todo.some(t => t.includes(COVER_TODO)), name);
+    assert.ok(r.report.todo.some(t => EXCLUSIVE_TODO.test(t)), name);
+    assert.ok(r.report.todo.some(t => /AI 生成/.test(t)), 'AI 生成声明那条保留');
+    const rec = Object.values(readLedger(root).articles)[0].platforms.toutiao;
+    assert.deepEqual([rec.status, rec.adapterStatus], ['draft', 'UIA_SAVED_VERIFIED']);
+    assert.match(rec.note, /封面未设置：/);
+  }
+});
+
+test('设封面脚本 cover_failed / upload_failed / dialog_missing / 锁屏（退出码 3）→ cover failed 且 note 带原因；脚本抛异常、没输出 RESULT 也一样', async () => {
+  const cases = [
+    ['cover-script-failed', coverScript('cover_failed', 6, null, '封面区没有出现「编辑 / 替换」，封面可能没设上'), /封面未设置：设封面脚本失败（封面没设上）：脚本 status=cover_failed，退出码 6：封面区没有出现/],
+    ['cover-script-upload', coverScript('upload_failed', 5, null, '上传后没出现缩略图'), /封面未设置：设封面脚本失败（上传失败）：脚本 status=upload_failed，退出码 5：上传后没出现缩略图/],
+    ['cover-script-dialog', coverScript('dialog_missing', 4, null, '文件框没出现'), /封面未设置：设封面脚本失败（文件框没出现或没关）：脚本 status=dialog_missing，退出码 4/],
+    ['cover-script-lock', coverScript('error', 3, null, '没等到头条号窗口'), /封面未设置：设封面脚本失败（没等到窗口或页面元素（锁屏时也会这样））：脚本 status=error，退出码 3：没等到头条号窗口/],
+    ['cover-script-nores', { code: 1, stdout: '', stderr: 'powershell 崩了' }, /封面未设置：设封面脚本没有输出 RESULT 行（退出码 1）：powershell 崩了/],
+    ['cover-script-throw', { throw: new Error('spawn EPERM') }, /封面未设置：设封面脚本执行异常：spawn EPERM/],
+  ];
+  for (const [name, res, re] of cases) {
+    const root = makeTrack(name, { publish: { adapter: 'uia' } });
+    const a = writeDraft(root, 'a');
+    const { deps, log } = makeDeps({ coverUiaResults: [res] });
+    const c = capture();
+    const r = await run([a, '--json'], c.io, deps);
+    assert.equal(r.exitCode, 0, name);
+    const f = r.report.files[0];
+    assert.deepEqual([f.status, f.code, f.cover], ['draft', 'UIA_SAVED_VERIFIED', 'failed'], name);
+    assert.match(f.coverNote, re, name);
+    assert.deepEqual([f.coverFile, f.exclusiveUnchecked], ['', null]);
+    assert.equal(log.cover.length, 1, 'python 已经跑过');
+    assert.deepEqual(log.verify, ['a'], '脚本失败不做复核');
+    assert.deepEqual(log.sleep, [6000]);
+    assert.ok(r.report.todo.some(t => t.includes(COVER_TODO)), name);
+    assert.ok(r.report.todo.some(t => EXCLUSIVE_TODO.test(t)), name);
+    assert.match(c.errText(), /设封面脚本：/, name);
+  }
+});
+
+test('脚本成功但复核 covers 仍为 0 → cover failed（note 写「复核仍无封面」）；复核读不到封面状态、复核没找到草稿也 failed', async () => {
+  const cases = [
+    ['cover-recheck-none', [NO_COVER(), NO_COVER()], /封面未设置：脚本报告已设置，但复核仍无封面$/],
+    ['cover-recheck-unknown', [NO_COVER(), { matched: true, gid: '1', covers: null, claimExclusive: null, note: '封面状态未知' }], /封面未设置：脚本报告已设置，但复核读不到封面状态（封面状态未知）/],
+    ['cover-recheck-miss', [NO_COVER(), { matched: false, note: '草稿箱 3 条里没有标题为「a」的草稿' }], /封面未设置：脚本报告已设置，但复核没找到这篇草稿/],
+  ];
+  for (const [name, verifyResults, re] of cases) {
+    const root = makeTrack(name, { publish: { adapter: 'uia' } });
+    const a = writeDraft(root, 'a');
+    const { deps, log } = makeDeps({ verifyResults });
+    const r = await run([a, '--json'], capture().io, deps);
+    assert.equal(r.exitCode, 0, name);
+    const f = r.report.files[0];
+    assert.deepEqual([f.status, f.cover], ['draft', 'failed'], name);
+    assert.match(f.coverNote, re, name);
+    assert.equal(log.coverUia.length, 1);
+    assert.deepEqual(log.sleep, [6000, 6000]);
+    assert.ok(r.report.todo.some(t => t.includes(COVER_TODO)), name);
+  }
+});
+
+test('uncheckExclusive=false：不传该参数、不检查 claimExclusive、exclusiveUnchecked 为 null；脚本自报取消失败或复核仍声明首发 → cover set 但待办加取消首发', async () => {
+  const root = makeTrack('cover-no-uncheck', { publish: { adapter: 'uia', cover: { uncheckExclusive: false } } });
+  const a = writeDraft(root, 'a');
+  // 复核显示仍声明首发：因为没要求取消，照样算 set
+  const { deps, log } = makeDeps({ verifyResults: [NO_COVER(), HAS_COVER({ claimExclusive: true })] });
+  const r = await run([a, '--json'], capture().io, deps);
+  assert.equal(r.exitCode, 0);
+  const f = r.report.files[0];
+  assert.deepEqual([f.cover, f.coverNote, f.exclusiveUnchecked], ['set', '封面已设置', null]);
+  assert.equal(log.coverUia[0].uncheckExclusive, false);
+  assert.ok(r.report.todo.some(t => EXCLUSIVE_TODO.test(t)), 'exclusiveUnchecked 不为 true → 待办提醒手动取消首发');
+  assert.ok(!r.report.todo.some(t => t.includes(COVER_TODO)));
+  // 脚本自报 exclusiveUnchecked=false（退出码 7）：封面已设，首发没取消，待办提醒
+  const root2 = makeTrack('cover-uncheck-fail', { publish: { adapter: 'uia' } });
+  const b = writeDraft(root2, 'b');
+  const d2 = makeDeps({ coverUiaResults: [coverScript('cover_set', 7, false, '取消头条首发失败：没找到勾选框')] });
+  const r2 = await run([b, '--json'], capture().io, d2.deps);
+  const f2 = r2.report.files[0];
+  assert.deepEqual([f2.cover, f2.exclusiveUnchecked], ['set', false]);
+  assert.equal(f2.coverNote, '封面已设置；头条首发未能取消勾选（取消头条首发失败：没找到勾选框）');
+  assert.ok(r2.report.todo.some(t => EXCLUSIVE_TODO.test(t)));
+  // 脚本说取消了、复核却显示仍声明首发：以复核为准
+  const root3 = makeTrack('cover-uncheck-recheck', { publish: { adapter: 'uia' } });
+  const c3 = writeDraft(root3, 'c');
+  const d3 = makeDeps({ verifyResults: [NO_COVER(), HAS_COVER({ claimExclusive: true })] });
+  const r3 = await run([c3, '--json'], capture().io, d3.deps);
+  const f3 = r3.report.files[0];
+  assert.deepEqual([f3.cover, f3.exclusiveUnchecked], ['set', false]);
+  assert.equal(f3.coverNote, '封面已设置；头条首发未能取消勾选（复核显示仍声明头条首发）');
+});
+
+test('封面路径含中文时改用系统临时目录；核对没拿到草稿编号 → cover failed 并说明', async () => {
+  const root = makeTrack('封面-中文目录', { publish: { adapter: 'uia' } });
+  const a = writeDraft(root, 'a');
+  const key = articleKey(fs.readFileSync(a, 'utf8'));
+  const { deps, log } = makeDeps();
+  const c = capture();
+  const r = await run([a, '--json'], c.io, deps);
+  const f = r.report.files[0];
+  assert.equal(f.cover, 'set');
+  const tmpFile = path.join(os.tmpdir(), `moshuo-toutiao-publish-cover-${key}.png`);
+  assert.equal(f.coverFile, tmpFile);
+  assert.equal(log.cover[0].out, tmpFile);
+  assert.equal(log.coverUia[0].coverFile, tmpFile);
+  assert.ok(exists(tmpFile), '假 python 把文件写到了临时目录');
+  fs.rmSync(tmpFile, { force: true });
+  assert.match(c.errText(), /数据目录含非英文字符，改用系统临时目录/);
+  assert.ok(!exists(path.join(root, 'data', 'cover')), '数据目录下没有建 cover 子目录');
+  // 核对没给 gid：没法设封面
+  const root2 = makeTrack('cover-nogid', { publish: { adapter: 'uia' } });
+  const b = writeDraft(root2, 'b');
+  const d2 = makeDeps({ verifyResults: [{ matched: true, note: '草稿箱共 3 条，标题精确命中' }] });
+  const r2 = await run([b, '--json'], capture().io, d2.deps);
+  assert.equal(r2.report.files[0].cover, 'failed');
+  assert.equal(r2.report.files[0].coverNote, '封面未设置：草稿箱核对没拿到草稿编号，没法对这篇草稿设封面');
+  assert.equal(d2.log.cover.length, 0);
+  assert.ok(r2.report.todo.some(t => t.includes(COVER_TODO)));
+});
+
+test('超时预核对命中路径也做后处理：草稿编号取预核对结果；封面失败不改 draft 结论', async () => {
+  const root = makeTrack('cover-precheck', { publish: { adapter: 'uia' } });
+  const a = writeDraft(root, 'a');
+  const timeout = { code: 5, stdout: 'RESULT:{"status":"timeout","wordsShown":"","message":"等待 90 秒没看到「草稿已保存」，最后状态「」"}', stderr: '' };
+  const { deps, log } = makeDeps({ uiaResults: [timeout], verifyResults: [NO_COVER('111'), HAS_COVER({ gid: '111' })] });
+  const r = await run([a, '--json'], capture().io, deps);
+  assert.equal(r.exitCode, 0);
+  const f = r.report.files[0];
+  assert.deepEqual([f.status, f.code, f.cover, f.exclusiveUnchecked], ['draft', 'UIA_SAVED_VERIFIED', 'set', true]);
+  assert.equal(f.coverNote, '封面已设置；头条首发已取消勾选');
+  assert.match(f.note, /第一次页面没出现保存状态.*核对：草稿箱共 3 条，标题精确命中（草稿 111，无封面，已声明头条首发）+；封面已设置；头条首发已取消勾选$/);
+  assert.equal(log.coverUia[0].gid, '111', '草稿编号来自预核对');
+  assert.deepEqual(log.verify, ['a', 'a']);
+  assert.deepEqual(log.sleep, [20000, 6000]);
+  assert.equal(log.uia.length, 1);
+  // 后处理失败：结论仍是 draft
+  const root2 = makeTrack('cover-precheck-fail', { publish: { adapter: 'uia' } });
+  const b = writeDraft(root2, 'b');
+  const d2 = makeDeps({ uiaResults: [timeout], coverResults: [{ code: 1, stdout: '', stderr: 'boom' }] });
+  const r2 = await run([b, '--json'], capture().io, d2.deps);
+  assert.deepEqual([r2.exitCode, r2.report.files[0].status, r2.report.files[0].cover], [0, 'draft', 'failed']);
 });
 
 // ========== E. 入箱方式 wechatsync：命令行全流程（假依赖） ==========

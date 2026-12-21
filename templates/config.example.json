@@ -21,6 +21,7 @@
     "intervalSeconds": "60-180",
     "requireTestOk": true,
     "uia": { "chromePath": "", "loadWaitSeconds": 60, "saveWaitSeconds": 90, "verifyAfterSeconds": 6 },
+    "cover": { "enabled": true, "python": "", "width": 1080, "height": 566, "brand": "莫说科技", "uncheckExclusive": true },
     "egress": {
       "probeUrls": ["https://myip.ipip.net", "https://4.ipw.cn"],
       "geoUrl": "http://ip-api.com/json/{ip}?fields=status,message,countryCode,country,regionName,city,isp,hosting,proxy",

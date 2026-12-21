@@ -32,6 +32,10 @@
  *           然后取发布锁，逐稿：写临时正文（<稿名>.clipboard.html / .txt）→ 调 uia-draft.ps1 → 页面显示「草稿已保存」才继续
  *           → 等 verifyAfterSeconds 秒 → 起只读浏览器调 draft_list 按标题精确核对（命中 → draft / UIA_SAVED_VERIFIED；
  *           没命中 → uncertain / UIA_SAVED_UNVERIFIED）→ 写账本 → 篇间随机等 intervalSeconds（最后一篇不等）。
+ *           判定为 draft 后做一步后处理（scripts/publish/cover.py + uia-cover.ps1，publish.cover.enabled 为 false 时跳过）：
+ *           按标题生成封面（<dataDir>/cover/<内容键>.png，已存在不重复生成）→ 给这篇草稿设封面、取消勾选「头条首发」
+ *           → 等 6 秒只读复核（封面数 > 0、未声明首发）。封面成败不改稿件的 status / code / 退出码（稿已在草稿箱里），
+ *           只写进账本 note、--json 的 cover / coverNote / coverFile / exclusiveUnchecked 与人工待办。
  *           脚本结果 timeout（页面在期限内没出现保存状态，偶发）→ 等 20 秒，先只读核对草稿箱（第一次可能其实已保存、只是状态
  *           没被识别到，有了就不再粘一遍，避免同标题的重复草稿），没有才对同一篇重跑一次；第二次仍 timeout 才记 UIA_TIMEOUT。
  *           非 saved 的结果：UIA_TIMEOUT、pasted_failed → UIA_NOT_FOREGROUND、error → UIA_ERROR（退出码 3 且页面显示未登录
@@ -54,6 +58,7 @@
  * 不读取、不导出 Cookie，不打印请求体里的个人字段。
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -88,6 +93,15 @@ const EDITOR_URL = toutiaoAdapter.EDITOR_URL;
 const DRAFT_LIST_URL = 'https://mp.toutiao.com/mp/agw/creator_center/draft_list?type=2&count=50&app_id=1231';
 /** uia 方式的入箱脚本（Windows PowerShell 5.1；文件须保持带 BOM 的 UTF-8，否则 5.1 读中文会乱）。 */
 const UIA_SCRIPT = fileURLToPath(new URL('./publish/uia-draft.ps1', import.meta.url));
+/** uia 方式的「设封面 + 取消头条首发」脚本（同样是带 BOM 的 UTF-8）。 */
+const UIA_COVER_SCRIPT = fileURLToPath(new URL('./publish/uia-cover.ps1', import.meta.url));
+/** 封面生成器（Pillow）。 */
+const COVER_PY = fileURLToPath(new URL('./publish/cover.py', import.meta.url));
+/** 生成封面、设封面两个子进程的硬超时（毫秒）。 */
+const COVER_SPAWN_TIMEOUT_MS = 120000;
+const UIA_COVER_SPAWN_TIMEOUT_MS = 300000;
+/** 设完封面、复核前等这么久（给头条落库留时间）。 */
+const COVER_RECHECK_MS = 6000;
 /** 传给 wechatsync 的 --timeout（等扩展连接的上限，毫秒）与子进程硬超时。 */
 const WECHATSYNC_TIMEOUT_MS = 180000;
 const WECHATSYNC_SPAWN_TIMEOUT_MS = WECHATSYNC_TIMEOUT_MS + 120000;
@@ -114,6 +128,8 @@ export const DEFAULT_PUBLISH = Object.freeze({
   adapter: 'uia',
   /** uia 方式的参数：chromePath 留空表示自动找（与 Playwright 用的同一个 chromePath 兜底）；两个等待是脚本内部的期限（saveWaitSeconds 给 90：2026-12-21 实测偶发保存状态出现得慢），verifyAfterSeconds 是页面显示已保存后、调只读接口核对前等几秒。 */
   uia: Object.freeze({ chromePath: '', loadWaitSeconds: 60, saveWaitSeconds: 90, verifyAfterSeconds: 6 }),
+  /** uia 方式入箱后的封面后处理：enabled 为 false 整个跳过；python 留空按「环境变量 PYTHON → python → py -3」找解释器（需装 Pillow）；uncheckExclusive 为 false 时不取消「头条首发」。 */
+  cover: Object.freeze({ enabled: true, python: '', width: 1080, height: 566, brand: '莫说科技', uncheckExclusive: true }),
   egress: Object.freeze({
     probeUrls: Object.freeze(['https://myip.ipip.net', 'https://4.ipw.cn']),
     geoUrl: 'http://ip-api.com/json/{ip}?fields=status,message,countryCode,country,regionName,city,isp,hosting,proxy',
@@ -174,6 +190,7 @@ function collectSpawn(r) {
 const copyDefaults = () => ({
   ...DEFAULT_PUBLISH,
   uia: { ...DEFAULT_PUBLISH.uia },
+  cover: { ...DEFAULT_PUBLISH.cover },
   egress: { ...DEFAULT_PUBLISH.egress, probeUrls: [...DEFAULT_PUBLISH.egress.probeUrls] },
 });
 
@@ -235,6 +252,30 @@ export function resolvePublishConfig(raw) {
     }
   }
 
+  if (raw.cover !== undefined && raw.cover !== null) {
+    const c = raw.cover;
+    if (!isPlainObject(c)) fail('cover', '必须是对象');
+    for (const k of Object.keys(c)) if (!(k in DEFAULT_PUBLISH.cover)) fail(`cover.${k}`, '是不认识的字段');
+    for (const k of ['enabled', 'uncheckExclusive']) {
+      const v = c[k];
+      if (v === undefined) continue;
+      if (typeof v !== 'boolean') fail(`cover.${k}`, `必须是布尔值 true / false，现在是 ${JSON.stringify(v)}`);
+      out.cover[k] = v;
+    }
+    for (const k of ['python', 'brand']) {
+      const v = c[k];
+      if (v === undefined) continue;
+      if (typeof v !== 'string') fail(`cover.${k}`, `必须是字符串，现在是 ${JSON.stringify(v)}`);
+      out.cover[k] = v;
+    }
+    for (const k of ['width', 'height']) {
+      const v = c[k];
+      if (v === undefined) continue;
+      if (!Number.isInteger(v) || v < 1) fail(`cover.${k}`, `必须是正整数，现在是 ${JSON.stringify(v)}`);
+      out.cover[k] = v;
+    }
+  }
+
   if (raw.egress !== undefined && raw.egress !== null) {
     const e = raw.egress;
     if (!isPlainObject(e)) fail('egress', '必须是对象');
@@ -279,6 +320,7 @@ export function loadPublishConfig(root) {
   cfg.profileDir = browser.expandHome(cfg.profileDir);
   cfg.chromePath = cfg.chromePath ? browser.expandHome(cfg.chromePath) : '';
   cfg.uia.chromePath = cfg.uia.chromePath ? browser.expandHome(cfg.uia.chromePath) : '';
+  cfg.cover.python = cfg.cover.python ? browser.expandHome(cfg.cover.python) : '';
   cfg.source = file;
   return cfg;
 }
@@ -401,12 +443,17 @@ export function pickExitCode(entries) {
   return incomplete ? 3 : 0;
 }
 
-/** 发布前人工待办：入箱成功的稿逐稿一条；结果不确定的稿给出核对与 resolve 的做法。 */
+/**
+ * 发布前人工待办：入箱成功的稿先一条 AI 生成声明；封面没设上（cover 不为 set）加一条选封面；
+ * exclusiveUnchecked 不为 true 加一条取消「头条首发」；结果不确定的稿给出核对与 resolve 的做法。
+ */
 export function manualTodo(entries) {
   const todo = [];
   for (const e of entries) {
     if (e.status === 'draft') {
-      todo.push(`「${e.title}」头条发布前在「发文 → 下一步 → 高级设置 → 作品声明」选「AI 生成」；不声明原创；不勾「头条首发」（声明后 72 小时内不能在其他平台发布）；草稿没有封面，发布前在后台选一张`);
+      todo.push(`「${e.title}」头条发布前在「发文 → 下一步 → 高级设置 → 作品声明」选「AI 生成」；不声明原创`);
+      if (e.cover !== 'set') todo.push(`「${e.title}」发布前在头条号后台选一张封面`);
+      if (e.exclusiveUnchecked !== true) todo.push(`「${e.title}」发布前取消勾选『头条首发』（声明后 72 小时内不能在其他平台发布）`);
     } else if (e.status === 'uncertain' || e.code === 'UNCERTAIN_LOCKED') {
       todo.push(`「${e.title}」结果不确定：立即到头条号后台核对草稿箱，确认后执行 node scripts/push.mjs resolve "${e.file}" --status <draft|none> --confirmed`);
     }
@@ -414,13 +461,14 @@ export function manualTodo(entries) {
   return todo;
 }
 
-/** 机读结果：只带约定的字段（files 每项带 adapter：这篇用的是哪种入箱方式）。 */
+/** 机读结果：只带约定的字段（files 每项带 adapter 与封面后处理结果 cover / coverNote / coverFile / exclusiveUnchecked；没做过后处理的 cover 为 skipped）。 */
 export function summarize(entries) {
-  const files = entries.map(({ file, title, status, code, pgcId, url, screenshot, note, adapter }) => ({ file, title, status, code, pgcId, url, screenshot, note, adapter }));
+  const files = entries.map(({ file, title, status, code, pgcId, url, screenshot, note, adapter, cover = 'skipped', coverNote = '', coverFile = '', exclusiveUnchecked = null }) =>
+    ({ file, title, status, code, pgcId, url, screenshot, note, adapter, cover, coverNote, coverFile, exclusiveUnchecked }));
   return { files, todo: manualTodo(entries), exitCode: pickExitCode(entries) };
 }
 
-/** 人读报告：逐稿一行（状态、code、标题、pgc_id、草稿链接、note、截图路径、方式名）加人工待办。 */
+/** 人读报告：逐稿一行（状态、code、标题、pgc_id、草稿链接、note、截图路径、方式名），做过封面后处理的再加一行「封面：…」，最后是人工待办。 */
 export function formatReport(result, { root, stateFile, today }) {
   const lines = [`【入草稿箱 ${today}】轨道目录：${root}｜账本：${stateFile}`];
   result.files.forEach((f, i) => {
@@ -431,6 +479,7 @@ export function formatReport(result, { root, stateFile, today }) {
     if (f.screenshot) parts.push(`截图：${f.screenshot}`);
     if (f.adapter) parts.push(`方式：${f.adapter}`);
     lines.push(parts.join('  '));
+    if (f.status === 'draft' && f.coverNote) lines.push(`  封面：${f.coverNote}${f.coverFile ? `（${f.coverFile}）` : ''}`);
   });
   if (result.todo.length) {
     lines.push('发布前人工待办：');
@@ -518,6 +567,42 @@ export function findDraftList(res) {
 
 const normTitle = t => String(t ?? '').replace(/\s+/g, ' ').trim();
 
+/** 草稿箱核对里「没命中」时封面相关字段的取值：都没有。 */
+const NO_COVER_STATE = Object.freeze({ gid: '', covers: null, claimExclusive: null });
+
+/**
+ * 从 draft_list 的一项读出草稿编号、封面数、是否声明头条首发（纯函数）。
+ * gid 是字符串；covers 是 graphic_extra.pgc_feed_covers（两层 JSON 字符串）解析后的数组长度；claimExclusive 来自 is_exclusive。
+ * 解析不出来的项按「未知」给 null，不抛错。
+ */
+export function draftCoverState(d) {
+  const out = { gid: '', covers: null, claimExclusive: null };
+  if (!d || typeof d !== 'object') return out;
+  if (d.gid !== undefined && d.gid !== null && String(d.gid).trim()) out.gid = String(d.gid).trim();
+  try {
+    let extra = d.graphic_extra;
+    if (typeof extra === 'string') extra = JSON.parse(extra);
+    let covers = extra && typeof extra === 'object' ? extra.pgc_feed_covers : undefined;
+    if (typeof covers === 'string') covers = JSON.parse(covers);
+    if (Array.isArray(covers)) out.covers = covers.length;
+  } catch {
+    // 解析失败按未知
+  }
+  const ex = d.is_exclusive;
+  if (typeof ex === 'boolean') out.claimExclusive = ex;
+  else if (ex === 0 || ex === 1) out.claimExclusive = ex === 1;
+  else if (ex === '0' || ex === 'false') out.claimExclusive = false;
+  else if (ex === '1' || ex === 'true') out.claimExclusive = true;
+  return out;
+}
+
+/** 封面与首发状态的人读描述，例如「草稿 7721687608799822379，无封面，已声明头条首发」。 */
+export function describeCoverState({ gid, covers, claimExclusive }) {
+  const cover = covers === null || covers === undefined ? '封面状态未知' : covers > 0 ? `${covers} 张封面` : '无封面';
+  const ex = claimExclusive === null || claimExclusive === undefined ? '头条首发状态未知' : claimExclusive ? '已声明头条首发' : '未声明头条首发';
+  return `${gid ? `草稿 ${gid}，` : ''}${cover}，${ex}`;
+}
+
 /** update_time 转毫秒时间戳：秒 / 毫秒数字、数字字符串或日期字符串；认不出返回 null。 */
 export function toEpochMs(v) {
   if (v === undefined || v === null || v === '') return null;
@@ -533,11 +618,12 @@ export function toEpochMs(v) {
 /**
  * 草稿箱只读核对（真实实现）：打开头条号编辑器页，用页面自己的登录态调草稿箱列表接口，按标题精确匹配。
  * 只发一个 GET 请求，不写任何东西。
- * @returns {Promise<{ matched: boolean, note: string, count?: number }>}
+ * @returns {Promise<{ matched: boolean, gid: string, covers: number|null, claimExclusive: boolean|null, note: string, count?: number }>}
+ *   命中时 gid 是草稿编号、covers 是封面数、claimExclusive 是是否声明头条首发（解析不了为 null）。
  */
 export async function verifyDraftInBox(page, title, { now = Date.now, freshMs = VERIFY_FRESH_MS } = {}) {
   await page.goto(EDITOR_URL, { waitUntil: 'domcontentloaded', timeout: 45000 });
-  if (toutiaoAdapter.isLoginUrl(page.url())) return { matched: false, note: `核对时被跳到登录页（${page.url()}），登录态可能已失效` };
+  if (toutiaoAdapter.isLoginUrl(page.url())) return { matched: false, ...NO_COVER_STATE, note: `核对时被跳到登录页（${page.url()}），登录态可能已失效` };
   const res = await page.evaluate(async url => {
     const read = async r => {
       const t = await r.text();
@@ -554,13 +640,15 @@ export async function verifyDraftInBox(page, title, { now = Date.now, freshMs = 
     }
   }, DRAFT_LIST_URL);
   const list = findDraftList(res);
-  if (!list) return { matched: false, note: `草稿箱列表接口没有返回 draft_list（${(res && (res.message || res.code)) || '无返回'}）` };
+  if (!list) return { matched: false, ...NO_COVER_STATE, note: `草稿箱列表接口没有返回 draft_list（${(res && (res.message || res.code)) || '无返回'}）` };
   const want = normTitle(title);
   const hit = list.find(d => d && typeof d === 'object' && normTitle(d.title) === want);
-  if (!hit) return { matched: false, note: `草稿箱 ${list.length} 条里没有标题为「${title}」的草稿`, count: list.length };
+  if (!hit) return { matched: false, ...NO_COVER_STATE, note: `草稿箱 ${list.length} 条里没有标题为「${title}」的草稿`, count: list.length };
   const ts = toEpochMs(hit.update_time);
-  if (ts !== null && now() - ts > freshMs) return { matched: false, note: `草稿箱里的同名草稿更新于 ${new Date(ts).toISOString()}，不是刚入箱的这一篇`, count: list.length };
-  return { matched: true, note: `草稿箱共 ${list.length} 条，标题精确命中${ts !== null ? `（更新于 ${new Date(ts).toISOString()}）` : ''}`, count: list.length };
+  if (ts !== null && now() - ts > freshMs) return { matched: false, ...NO_COVER_STATE, note: `草稿箱里的同名草稿更新于 ${new Date(ts).toISOString()}，不是刚入箱的这一篇`, count: list.length };
+  const cs = draftCoverState(hit);
+  const note = `草稿箱共 ${list.length} 条，标题精确命中（${describeCoverState(cs)}${ts !== null ? `，更新于 ${new Date(ts).toISOString()}` : ''}）`;
+  return { matched: true, ...cs, note, count: list.length };
 }
 
 /**
@@ -670,6 +758,157 @@ export function interpretWechatsyncSync(r) {
   return wsFailure('failed', `WECHATSYNC_${dc || 'FAILED'}`, `${x.error || '未知错误'}${d.agent_hint ? `；建议：${d.agent_hint}` : ''}`);
 }
 
+// ---------- 方式 uia：封面后处理（纯函数） ----------
+
+/** 路径只含可打印英文字符（设封面脚本靠剪贴板把路径粘进系统文件框，中文路径没验证过）。 */
+const isAsciiPath = p => /^[\x20-\x7E]*$/.test(String(p));
+
+/**
+ * 封面文件路径：固定 <dataDir>/cover/<内容键>.png；含非英文字符时改用系统临时目录下的 moshuo-toutiao-publish-cover-<内容键>.png；
+ * 仍含非英文字符就不做封面，file 为空串并给出原因。
+ */
+export function chooseCoverFile(dataDir, key, { tmpdir = () => os.tmpdir() } = {}) {
+  const primary = path.join(dataDir, 'cover', `${key}.png`);
+  if (isAsciiPath(primary)) return { file: primary, fallback: false, reason: '' };
+  const alt = path.join(tmpdir(), `moshuo-toutiao-publish-cover-${key}.png`);
+  if (isAsciiPath(alt)) return { file: alt, fallback: true, reason: '' };
+  return { file: '', fallback: true, reason: `封面路径含非英文字符，设封面脚本没法把路径粘进系统文件框（${primary}；${alt}）` };
+}
+
+/** Python 解释器候选（纯函数）：配置 cover.python → 环境变量 PYTHON → python（PATH）→ py -3。每项是 [命令, …前缀参数]。 */
+export function pythonCandidates(python, env = process.env) {
+  const list = [];
+  for (const p of [python, env.PYTHON]) if (p !== undefined && p !== null && String(p).trim()) list.push([String(p).trim()]);
+  list.push(['python'], ['py', '-3']);
+  return list;
+}
+
+/**
+ * 解读 cover.py 的一次运行（纯函数）。
+ * @returns {{ ok: boolean, file: string, note: string }} ok 时 file 是封面路径（脚本打到 stdout 的那一行，退而求其次是 --out 指定的路径）；失败时 note 是原因。
+ */
+export function interpretCoverGen(r, out) {
+  const tail = [String(r.stderr || '').trim(), String(r.stdout || '').trim()].filter(Boolean).join(' ').slice(-300);
+  if (r.signal) return { ok: false, file: '', note: `生成封面时 Python 被中止（${r.signal}）` };
+  if (r.error) return { ok: false, file: '', note: `没有找到可用的 Python（${r.error}）；请在 config.json 的 publish.cover.python 指定解释器路径（需装 Pillow），或设置环境变量 PYTHON` };
+  if (r.code !== 0) return { ok: false, file: '', note: `生成封面失败（退出码 ${r.code}）${tail ? `：${tail}` : ''}` };
+  const line = String(r.stdout || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean).pop() || '';
+  const file = [line, out].find(f => f && fs.existsSync(f)) || '';
+  if (!file) return { ok: false, file: '', note: `生成封面失败：脚本退出码 0 但没有找到封面文件（${out}）` };
+  return { ok: true, file, note: '' };
+}
+
+/** uia-cover.ps1 退出码的含义（脚本约定）。 */
+const COVER_EXIT_MEANING = { 2: '参数错误', 3: '没等到窗口或页面元素（锁屏时也会这样）', 4: '文件框没出现或没关', 5: '上传失败', 6: '封面没设上', 7: '取消头条首发失败' };
+
+/**
+ * 解读 uia-cover.ps1 的一次运行（纯函数）。脚本输出 RESULT:{"status":"cover_set|cover_failed|upload_failed|dialog_missing|error|exclusive_unchecked",
+ * "exclusiveUnchecked":true|false|null,"message":"…"}，退出码 0 成功。
+ * @param {{ uncheckExclusive?: boolean }} o 是否传了 -UncheckExclusive：没传就不看 exclusiveUnchecked（给 null）
+ * @returns {{ cover: 'set'|'failed', exclusiveUnchecked: boolean|null, note: string }}
+ *   cover 为 failed 时 note 是原因（含脚本 status 与 message）；为 set 时 note 只在「首发没取消成」时有内容，否则为空串。
+ */
+export function interpretCoverUia(r, { uncheckExclusive = true } = {}) {
+  const res = parseResultLine(r.stdout);
+  const message = res && typeof res.message === 'string' ? res.message : '';
+  const status = res && typeof res.status === 'string' ? res.status : '';
+  const code = r.code === null || r.code === undefined ? NaN : Number(r.code);
+  const tail = [String(r.stderr || '').trim(), String(r.stdout || '').replace(/RESULT:[^\n]*/, '').trim()].filter(Boolean).join(' ').slice(-300);
+  const detail = `${status ? `脚本 status=${status}，` : ''}退出码 ${r.code ?? '无'}${message ? `：${message}` : tail ? `：${tail}` : ''}`;
+  const flag = v => (v === true ? true : v === false ? false : null);
+  if (r.signal) return { cover: 'failed', exclusiveUnchecked: null, note: `设封面时 PowerShell 被中止（${r.signal}），封面是否设上未知` };
+  if (r.error) return { cover: 'failed', exclusiveUnchecked: null, note: `无法启动 powershell.exe：${r.error}` };
+  if (!res) return { cover: 'failed', exclusiveUnchecked: null, note: `设封面脚本没有输出 RESULT 行（退出码 ${r.code ?? '无'}）${tail ? `：${tail}` : ''}` };
+  const reported = uncheckExclusive ? flag(res.exclusiveUnchecked) : null;
+  // 脚本以 status 为准：cover_set 时封面已设上（退出码 7 只表示「头条首发」没取消成）
+  if (status !== 'cover_set') {
+    const meaning = COVER_EXIT_MEANING[code] ? `（${COVER_EXIT_MEANING[code]}）` : '';
+    return { cover: 'failed', exclusiveUnchecked: null, note: `设封面脚本失败${meaning}：${detail}` };
+  }
+  if (uncheckExclusive && reported !== true) return { cover: 'set', exclusiveUnchecked: reported, note: `头条首发未能取消勾选${message ? `（${message}）` : code !== 0 ? `（退出码 ${r.code}）` : '（脚本没有报告结果）'}` };
+  return { cover: 'set', exclusiveUnchecked: reported, note: '' };
+}
+
+/** 稿件进草稿箱后的封面后处理没做（没启用、不是 uia 方式、稿件没进草稿箱）时的结果。 */
+const coverSkipped = (coverNote = '') => ({ cover: 'skipped', coverNote, coverFile: '', exclusiveUnchecked: null });
+
+/**
+ * 封面后处理：生成封面 → 调 uia-cover.ps1 设封面并取消头条首发 → 等 COVER_RECHECK_MS 只读复核。
+ * 只在 uia 方式、这一篇已判定 draft / UIA_SAVED_VERIFIED 时调用；成败只体现在返回值里，不抛错、不改稿件结论。
+ * @param {object} v 判定 draft 的那次草稿箱核对结果（要有 gid）
+ * @returns {Promise<{ cover: 'set'|'skipped'|'failed', coverNote: string, coverFile: string, exclusiveUnchecked: boolean|null }>}
+ */
+async function coverPostProcess({ e, cfg, err, d, v }) {
+  const cc = cfg.cover;
+  if (!cc.enabled) return coverSkipped('草稿无封面，发布前在后台选一张（封面后处理已关闭：publish.cover.enabled 为 false）');
+  const fail = note => ({ cover: 'failed', coverNote: `封面未设置：${note}`, coverFile: '', exclusiveUnchecked: null });
+  const gid = String(v.gid || '').trim();
+  if (!gid) return fail('草稿箱核对没拿到草稿编号，没法对这篇草稿设封面');
+  const chosen = chooseCoverFile(cfg.dataDir, e.key);
+  if (!chosen.file) return fail(chosen.reason);
+  const coverFile = chosen.file;
+
+  // 1. 生成封面（已存在就不重复生成）
+  if (fs.existsSync(coverFile)) {
+    err(`封面已存在，不重复生成：${coverFile}`);
+  } else {
+    err(`生成封面：${coverFile}${chosen.fallback ? '（数据目录含非英文字符，改用系统临时目录）' : ''}`);
+    let gen;
+    try {
+      gen = interpretCoverGen(await d.cover({ title: e.title, out: coverFile, brand: cc.brand, width: cc.width, height: cc.height, python: cc.python, script: COVER_PY }), coverFile);
+    } catch (err2) {
+      gen = { ok: false, file: '', note: `生成封面时执行异常：${err2.message}` };
+    }
+    if (!gen.ok) {
+      err(`封面没有生成：${gen.note}`);
+      return fail(gen.note);
+    }
+  }
+
+  // 2. 设封面并取消头条首发
+  err(`给草稿 ${gid} 设封面${cc.uncheckExclusive ? '并取消勾选「头条首发」' : ''}（界面自动化）`);
+  let r;
+  try {
+    r = await d.coverUia({ gid, coverFile, uncheckExclusive: cc.uncheckExclusive, script: UIA_COVER_SCRIPT });
+  } catch (err2) {
+    err(`设封面脚本：执行异常（${err2.message}）`);
+    return fail(`设封面脚本执行异常：${err2.message}`);
+  }
+  const u = interpretCoverUia(r, { uncheckExclusive: cc.uncheckExclusive });
+  if (u.cover !== 'set') {
+    err(`设封面脚本：${u.note}`);
+    return fail(u.note);
+  }
+  if (u.note) err(`设封面脚本：封面已设置，但${u.note}`);
+
+  // 3. 复核：只读接口再看一眼封面与首发状态
+  err(`等 ${COVER_RECHECK_MS / 1000} 秒后用只读接口复核封面与头条首发`);
+  await d.sleep(COVER_RECHECK_MS);
+  let v2;
+  try {
+    v2 = await withVerifyBrowser(d, cfg, page => d.verify(page, e.title));
+  } catch (err2) {
+    v2 = { matched: false, failed: true, note: `复核没做成（${err2.message}）` };
+  }
+  const covered = v2.matched && v2.covers !== null && v2.covers !== undefined && v2.covers > 0;
+  if (!covered) {
+    const why = v2.failed ? v2.note : !v2.matched ? `复核没找到这篇草稿（${v2.note}）` : v2.covers === null || v2.covers === undefined ? `复核读不到封面状态（${v2.note}）` : '复核仍无封面';
+    const note = `脚本报告已设置，但${why}`;
+    err(`封面复核：${note}`);
+    return { ...fail(note), exclusiveUnchecked: u.exclusiveUnchecked };
+  }
+  const parts = ['封面已设置'];
+  let exclusiveUnchecked = u.exclusiveUnchecked;
+  if (cc.uncheckExclusive) {
+    // 脚本说取消了、复核却显示仍声明首发：以复核为准
+    if (exclusiveUnchecked === true && v2.claimExclusive === true) exclusiveUnchecked = false;
+    parts.push(exclusiveUnchecked === true ? '头条首发已取消勾选' : u.note || '头条首发未能取消勾选（复核显示仍声明头条首发）');
+  }
+  const coverNote = parts.join('；');
+  err(`封面复核：${coverNote}（${v2.note}）`);
+  return { cover: 'set', coverNote, coverFile, exclusiveUnchecked };
+}
+
 // ---------- 依赖 ----------
 
 /**
@@ -704,7 +943,39 @@ function runWechatsyncBin(args) {
   return collectSpawn(r);
 }
 
-/** 真实依赖：适配器、浏览器、出口自检、等待、机检、时钟、随机数、界面自动化脚本、草稿箱只读核对、wechatsync 命令行、平台。测试里逐项替换成假实现。 */
+/**
+ * 调 cover.py 生成封面（真实实现）。解释器按「cover.python → 环境变量 PYTHON → python → py -3」逐个试，起不来（或只是 Windows 的
+ * python 占位程序，退出码 9009）就换下一个；找到后带 PYTHONUTF8 / PYTHONIOENCODING 跑脚本，硬超时 COVER_SPAWN_TIMEOUT_MS。
+ */
+function runCoverGen({ title, out, brand, width, height, python = '', script = COVER_PY }) {
+  const args = ['--title', String(title), '--out', out];
+  if (brand) args.push('--brand', String(brand));
+  args.push('--width', String(width), '--height', String(height));
+  const env = { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' };
+  let last = null;
+  for (const [cmd, ...pre] of pythonCandidates(python)) {
+    const r = collectSpawn(spawnSync(cmd, [...pre, script, ...args], { windowsHide: true, timeout: COVER_SPAWN_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024, env }));
+    if (r.error || r.code === 9009) {
+      last = r;
+      continue;
+    }
+    if (r.code === 0 && !fs.existsSync(out)) return { ...r, code: 1, stderr: `cover.py 退出码 0 但没有生成封面文件：${out}` };
+    return r;
+  }
+  return last || { code: null, signal: '', error: 'spawnSync ENOENT（没有找到 python）', stdout: '', stderr: '' };
+}
+
+/**
+ * 调 uia-cover.ps1（真实实现）：-Gid 草稿编号 -CoverFile 封面路径，uncheckExclusive 为 true 时加 -UncheckExclusive。
+ * 脚本自己启动并关闭技能专用 Chrome；锁屏时退出码 3。
+ */
+function runCoverUiaScript({ gid, coverFile, uncheckExclusive = true, script = UIA_COVER_SCRIPT }) {
+  const args = ['-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', script, '-Gid', String(gid), '-CoverFile', coverFile];
+  if (uncheckExclusive) args.push('-UncheckExclusive');
+  return collectSpawn(spawnSync('powershell.exe', args, { windowsHide: true, timeout: UIA_COVER_SPAWN_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024 }));
+}
+
+/** 真实依赖：适配器、浏览器、出口自检、等待、机检、时钟、随机数、界面自动化脚本、草稿箱只读核对、封面生成与设封面脚本、wechatsync 命令行、平台。测试里逐项替换成假实现。 */
 export function realDeps() {
   return {
     adapter: toutiaoAdapter,
@@ -716,6 +987,8 @@ export function realDeps() {
     rand: () => Math.random(),
     uia: o => runUiaScript(o),
     verify: (page, title) => verifyDraftInBox(page, title),
+    cover: o => runCoverGen(o),
+    coverUia: o => runCoverUiaScript(o),
     wechatsync: args => runWechatsyncBin(args),
     platform: () => process.platform,
   };
@@ -767,6 +1040,7 @@ function commitResult(e, it, r, { st, P }) {
   S.record(st, e.key, { title: e.title, sourcePath: e.file, sha: sha256Hex(it.text) }, PLATFORM, { status: r.status, adapterStatus: r.code, itemId: r.itemId || '', url: r.url || '', note: r.note || '' });
   S.saveState(P.stateFile, st);
   Object.assign(e, { status: r.status, code: r.code, pgcId: r.itemId || '', url: r.url || '', screenshot: r.screenshot || '', note: r.note || '' });
+  if (r.cover) Object.assign(e, r.cover);
 }
 
 /** 某一稿结果不是 draft：本批立即停止，其余稿记 SKIPPED_AFTER_FAILURE。 */
@@ -875,7 +1149,10 @@ async function runBuiltin({ ready, items, cfg, P, limits, st, err, d }) {
 
 // ---------- 入箱方式：uia（普通浏览器 + 界面自动化，缺省，仅 Windows） ----------
 
-/** 一篇稿的 uia 入箱：写临时正文 → 调脚本（timeout 只重跑一次）→ 页面显示已保存后用只读接口核对草稿箱。 */
+/**
+ * 一篇稿的 uia 入箱：写临时正文 → 调脚本（timeout 只重跑一次）→ 页面显示已保存后用只读接口核对草稿箱 → 判定 draft 后做封面后处理。
+ * 封面后处理的结论挂在返回值的 cover 字段上（{ cover, coverNote, coverFile, exclusiveUnchecked }），不改 status / code。
+ */
 async function uiaPushOne({ e, it, cfg, err, d }) {
   const files = clipboardFiles(it.file);
   // 正文：本轨道不配图，渲染后出现 <img> 一律拒存——在启动任何浏览器之前
@@ -891,6 +1168,11 @@ async function uiaPushOne({ e, it, cfg, err, d }) {
   err(`入箱「${e.title}」：普通 Chrome 打开头条号编辑器，界面自动化写标题、粘贴带格式正文（临时文件 ${files.htmlFile}）`);
   const call = () => d.uia({ title: e.title, htmlFile: files.htmlFile, textFile: files.textFile, profileDir: cfg.profileDir, chromePath: cfg.uia.chromePath || cfg.chromePath, loadWaitSeconds: cfg.uia.loadWaitSeconds, saveWaitSeconds: cfg.uia.saveWaitSeconds, script: UIA_SCRIPT });
   const logResult = r => err(`界面自动化返回：${r.code}${r.message ? `（${r.message}）` : ''}${r.wordsShown ? `，编辑器显示 ${r.wordsShown} 字` : ''}`);
+  // 判定 draft：先把入箱结论定下来，再做封面后处理（封面成败只追加到 note 与 cover 字段）
+  const finishDraft = async (v, base) => {
+    const cover = await coverPostProcess({ e, cfg, err, d, v });
+    return { status: 'draft', code: 'UIA_SAVED_VERIFIED', note: `${base}；${cover.coverNote}`, cover };
+  };
   let first;
   try {
     first = interpretUiaResult(await call());
@@ -912,7 +1194,7 @@ async function uiaPushOne({ e, it, cfg, err, d }) {
     }
     if (pre.matched) {
       err(`草稿箱预核对：命中（${pre.note}），不再重跑`);
-      return { status: 'draft', code: 'UIA_SAVED_VERIFIED', note: `普通浏览器方式入箱，草稿箱只读核对命中（第一次页面没出现保存状态：${first.message}；核对：${pre.note}）；草稿无封面，发布前在后台选一张` };
+      return await finishDraft(pre, `普通浏览器方式入箱，草稿箱只读核对命中（第一次页面没出现保存状态：${first.message}；核对：${pre.note}）`);
     }
     err(`草稿箱预核对：未命中（${pre.note}），同一篇重跑一次`);
     try {
@@ -945,7 +1227,7 @@ async function uiaPushOne({ e, it, cfg, err, d }) {
   const shown = `${first.message || '页面显示「草稿已保存」'}${first.wordsShown ? `，编辑器显示 ${first.wordsShown} 字` : ''}`;
   if (v.matched) {
     err(`草稿箱核对：命中（${v.note}）`);
-    return { status: 'draft', code: 'UIA_SAVED_VERIFIED', note: `普通浏览器方式入箱，草稿箱只读核对命中（${shown}；${v.note}）；草稿无封面，发布前在后台选一张` };
+    return await finishDraft(v, `普通浏览器方式入箱，草稿箱只读核对命中（${shown}；${v.note}）`);
   }
   err(`草稿箱核对：未命中（${v.note}）`);
   return { status: 'uncertain', code: 'UIA_SAVED_UNVERIFIED', note: `页面显示已保存但草稿箱没找到，请到头条号后台核对后 resolve（${shown}；${v.note}）` };
@@ -1176,7 +1458,7 @@ async function cmdLogin(args, { out, d }) {
  * 命令行入口：解析参数、分发子命令、把运行错误转成退出码 1。不调用 process.exit。
  * @param {string[]} argv process.argv.slice(2)
  * @param {{ out?: (s: string) => void, err?: (s: string) => void }} [io] 输出：out 是结果（--json 走这里），err 是过程日志与错误
- * @param {object} [deps] 依赖覆盖（adapter / launch / egress / sleep / lint / now / rand / uia / verify / wechatsync / platform），默认真实实现
+ * @param {object} [deps] 依赖覆盖（adapter / launch / egress / sleep / lint / now / rand / uia / verify / cover / coverUia / wechatsync / platform），默认真实实现
  * @returns {Promise<{ exitCode: number, report: object | null }>}
  */
 export async function run(argv, io = {}, deps = {}) {
