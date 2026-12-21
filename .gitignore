@@ -1,0 +1,11 @@
+# 依赖与运行产物
+node_modules/
+*.log
+*.tmp
+
+# 本机试用时生成的轨道数据不进仓库
+artifacts/
+
+# 系统
+.DS_Store
+Thumbs.db
