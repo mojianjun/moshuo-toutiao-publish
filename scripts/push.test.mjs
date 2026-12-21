@@ -1,6 +1,7 @@
 // push.mjs（入今日头条草稿箱）的单元测试：闸门判定纯函数 + 用假依赖跑命令行全流程。
 // 运行：在技能根目录执行 npm test。夹具全部写在系统临时目录；不触网、不启动浏览器
-// （浏览器、适配器、出口自检、等待都是假实现，机检在标明「真实机检」的用例里用 lint.mjs 跑临时目录里的合规稿）。
+// （浏览器、适配器、出口自检、等待、界面自动化脚本、草稿箱核对、wechatsync 命令行都是假实现，
+//  机检在标明「真实机检」的用例里用 lint.mjs 跑临时目录里的合规稿）。
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -12,6 +13,8 @@ import { createRequire } from 'node:module';
 import {
   run, planFiles, pickExitCode, summarize, manualTodo, formatReport, lintNote,
   resolvePublishConfig, loadPublishConfig, publishPaths, articleKey, readRedline, redlinePathFor, realDeps, DEFAULT_PUBLISH,
+  parseInterval, clipboardFiles, parseResultLine, interpretUiaResult, findDraftList, toEpochMs, verifyDraftInBox,
+  parseJsonObject, interpretWechatsyncAuth, interpretWechatsyncSync,
 } from './push.mjs';
 import { narrative } from './lib/text.mjs';
 
@@ -49,13 +52,17 @@ function compliantBody(paras = 11, shift = 0) {
 }
 
 let seq = 0;
-/** 轨道目录：persona.md、config.json（publish 段指向临时 dataDir / profileDir）、可选 TEST_OK。稿件放 drafts/（不是日期目录，互不算旧稿）。 */
+/**
+ * 轨道目录：persona.md、config.json（publish 段指向临时 dataDir / profileDir）、可选 TEST_OK。稿件放 drafts/（不是日期目录，互不算旧稿）。
+ * publish.adapter 缺省写成 builtin：原有用例继续跑内置接口路线，不受「缺省方式改成 uia」影响；要测别的在 publish 里覆盖
+ * （传 adapter: undefined 会把这项从 config.json 里拿掉，用来验证缺省值）。
+ */
 function makeTrack(name, { publish = {}, testOk = true } = {}) {
   const root = path.join(TMP, `${name}-${++seq}`);
   fs.mkdirSync(path.join(root, 'drafts'), { recursive: true });
   fs.writeFileSync(path.join(root, 'persona.md'), PERSONA);
   if (testOk) fs.writeFileSync(path.join(root, 'TEST_OK'), '2026-12-21 核对：测试稿在后台是草稿');
-  fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify({ publish: { dataDir: path.join(root, 'data'), profileDir: path.join(root, 'profile'), ...publish } }));
+  fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify({ publish: { dataDir: path.join(root, 'data'), profileDir: path.join(root, 'profile'), adapter: 'builtin', ...publish } }));
   return root;
 }
 /** 写一篇稿（默认红线 PASS）；每篇正文起点轮换，内容键互不相同；redline 为 null 时不写结论文件。 */
@@ -78,10 +85,18 @@ function seedLedger(root, records) {
 const readLedger = root => S.loadState(publishPaths(loadPublishConfig(root)).stateFile);
 const exists = p => fs.existsSync(p);
 
-/** 假依赖：记录调用次数；results 是 saveDraft 逐次返回的结果（{ throw: Error } 表示抛异常）。 */
-function makeDeps({ loginOk = true, egressOk = true, results = [] } = {}) {
-  const log = { launch: 0, close: 0, checkLogin: 0, egress: 0, sleep: [], saveDraft: [], goto: [] };
+/**
+ * 假依赖：记录调用次数；results 是 saveDraft 逐次返回的结果（{ throw: Error } 表示抛异常）；
+ * uiaResults 是界面自动化脚本逐次返回的 { code, stdout, stderr }；verifyResults 是草稿箱核对逐次返回的 { matched, note }；
+ * ws 是 wechatsync 的返回 { auth: […], sync: […] }，按调用顺序各取一个。不写就取「成功」的默认返回。platform 缺省报 win32。
+ */
+function makeDeps({ loginOk = true, egressOk = true, results = [], uiaResults = [], verifyResults = [], ws = {} } = {}) {
+  const log = { launch: 0, close: 0, checkLogin: 0, egress: 0, sleep: [], saveDraft: [], goto: [], uia: [], uiaFiles: [], verify: [], wechatsync: [] };
   const queue = [...results];
+  const uiaQueue = [...uiaResults];
+  const verifyQueue = [...verifyResults];
+  const wsAuth = [...(ws.auth || [])];
+  const wsSync = [...(ws.sync || [])];
   const deps = {
     now: () => new Date(),
     rand: () => 0.5,
@@ -102,6 +117,27 @@ function makeDeps({ loginOk = true, egressOk = true, results = [] } = {}) {
     },
     egress: async () => { log.egress += 1; return egressOk ? { ok: true, ip: '113.248.246.23', reason: '出口 113.248.246.23：中国 重庆 重庆 电信' } : { ok: false, ip: '1.2.3.4', reason: '出口在 美国（洛杉矶 洛杉矶），不是 CN' }; },
     sleep: async ms => { log.sleep.push(ms); },
+    platform: () => 'win32',
+    uia: async o => {
+      log.uia.push(o);
+      // 调脚本的那一刻临时正文文件应当已经写好
+      log.uiaFiles.push({ html: exists(o.htmlFile) ? fs.readFileSync(o.htmlFile, 'utf8') : null, text: exists(o.textFile) ? fs.readFileSync(o.textFile, 'utf8') : null });
+      return uiaQueue.shift() || { code: 0, stdout: 'RESULT:{"status":"saved","wordsShown":"1300","message":"页面显示「草稿已保存」"}\r\n', stderr: '' };
+    },
+    verify: async (page, title) => {
+      log.verify.push(title);
+      const v = verifyQueue.shift();
+      return v === undefined ? { matched: true, note: '草稿箱共 3 条，标题精确命中' } : v;
+    },
+    wechatsync: async args => {
+      log.wechatsync.push(args);
+      const isAuth = args.includes('auth');
+      const v = (isAuth ? wsAuth : wsSync).shift();
+      if (v) return v;
+      return isAuth
+        ? { code: 0, stdout: JSON.stringify({ isAuthenticated: true, username: '测试号' }), stderr: '' }
+        : { code: 0, stdout: JSON.stringify({ success: true, successCount: 1, failedCount: 0, results: [{ platform: 'toutiao', success: true, draftOnly: true }] }), stderr: '' };
+    },
   };
   return { deps, log };
 }
@@ -242,7 +278,7 @@ test('summarize / manualTodo / formatReport：只带约定字段；待办逐稿�
   const r = summarize(entries);
   assert.deepEqual(Object.keys(r), ['files', 'todo', 'exitCode']);
   assert.equal(r.exitCode, 12);
-  assert.deepEqual(Object.keys(r.files[0]), ['file', 'title', 'status', 'code', 'pgcId', 'url', 'screenshot', 'note']);
+  assert.deepEqual(Object.keys(r.files[0]), ['file', 'title', 'status', 'code', 'pgcId', 'url', 'screenshot', 'note', 'adapter']);
   assert.equal(r.files.length, 3);
   assert.equal(r.todo.length, 2);
   assert.match(r.todo[0], /「甲」.*作品声明.*AI 生成.*不声明原创.*不勾「头条首发」.*72 小时.*没有封面/);
@@ -504,7 +540,7 @@ test('--json：stdout 只有 { files, todo, exitCode }，files 元素只有约�
   assert.deepEqual(parsed, r.report);
   assert.equal(parsed.exitCode, 3);
   assert.deepEqual(Object.keys(parsed), ['files', 'todo', 'exitCode']);
-  assert.deepEqual(Object.keys(parsed.files[0]).sort(), ['code', 'file', 'note', 'pgcId', 'screenshot', 'status', 'title', 'url']);
+  assert.deepEqual(Object.keys(parsed.files[0]).sort(), ['adapter', 'code', 'file', 'note', 'pgcId', 'screenshot', 'status', 'title', 'url']);
   assert.equal(parsed.files[0].file, a);
   assert.equal(parsed.files[0].title, 'a');
   assert.ok(c.errText().includes('可入箱 1 篇'), '过程日志在 stderr');
@@ -700,6 +736,600 @@ test('真实机检：合规稿放行进入入箱；轨道 config.json 的机检�
   assert.equal(r2.report.files[0].code, 'LINT_FAILED');
   assert.match(r2.report.files[0].note, /BODY_LENGTH/);
   assert.equal(d2.log.launch, 0);
+});
+
+// ========== C. 配置与纯函数：三种入箱方式 ==========
+test('配置：缺省 adapter 是 uia，uia 子段补缺省值；adapter 取值非法、uia 子段类型不对都抛中文错误；parseInterval', () => {
+  const dflt = resolvePublishConfig(undefined);
+  assert.equal(dflt.adapter, 'uia');
+  assert.deepEqual(dflt.uia, { chromePath: '', loadWaitSeconds: 60, saveWaitSeconds: 90, verifyAfterSeconds: 6 });
+  const c = resolvePublishConfig({ adapter: 'wechatsync', uia: { chromePath: '~/chrome.exe', loadWaitSeconds: 30, verifyAfterSeconds: 0 } });
+  assert.equal(c.adapter, 'wechatsync');
+  assert.deepEqual(c.uia, { chromePath: '~/chrome.exe', loadWaitSeconds: 30, saveWaitSeconds: 90, verifyAfterSeconds: 0 });
+  const bad = [
+    [{ adapter: 'playwright' }, /publish\.adapter 只能是 uia、wechatsync、builtin 之一，现在是 "playwright"/],
+    [{ adapter: 'UIA' }, /publish\.adapter 只能是 uia、wechatsync、builtin 之一/],
+    [{ adapter: 1 }, /publish\.adapter 只能是 uia、wechatsync、builtin 之一/],
+    [{ uia: [] }, /publish\.uia 必须是对象/],
+    [{ uia: { chromPath: 'x' } }, /publish\.uia\.chromPath 是不认识的字段/],
+    [{ uia: { chromePath: 3 } }, /publish\.uia\.chromePath 必须是字符串/],
+    [{ uia: { loadWaitSeconds: 0 } }, /publish\.uia\.loadWaitSeconds 必须是正整数/],
+    [{ uia: { saveWaitSeconds: 2.5 } }, /publish\.uia\.saveWaitSeconds 必须是正整数/],
+    [{ uia: { verifyAfterSeconds: -1 } }, /publish\.uia\.verifyAfterSeconds 必须是非负整数/],
+  ];
+  for (const [raw, re] of bad) assert.throws(() => resolvePublishConfig(raw), re, JSON.stringify(raw));
+  assert.deepEqual(parseInterval('60-180'), { minMs: 60000, maxMs: 180000 });
+  assert.throws(() => parseInterval('60'), /intervalSeconds 要写成/);
+  // loadPublishConfig 把 uia.chromePath 的 ~ 展开
+  const root = makeTrack('cfg-uia', { publish: { adapter: 'uia', uia: { chromePath: '~/chrome.exe' } } });
+  assert.equal(loadPublishConfig(root).uia.chromePath, path.join(os.homedir(), 'chrome.exe'));
+});
+
+test('interpretUiaResult：按退出码与 RESULT.status 映射；没有 RESULT 行、被中止、启动失败；带 BOM 也能解析', () => {
+  const R = (code, obj, extra = {}) => ({ code, stdout: `RESULT:${JSON.stringify(obj)}\r\n`, stderr: '', ...extra });
+  const saved = interpretUiaResult(R(0, { status: 'saved', wordsShown: '1300', message: '页面显示「草稿已保存」' }));
+  assert.deepEqual([saved.saved, saved.status, saved.code, saved.wordsShown], [true, 'draft', 'UIA_SAVED_VERIFIED', '1300']);
+  const t = interpretUiaResult(R(5, { status: 'timeout', message: '等待 60 秒没看到「草稿已保存」，最后状态「」' }));
+  assert.deepEqual([t.saved, t.status, t.code], [false, 'failed', 'UIA_TIMEOUT']);
+  assert.match(t.note, /没有出现「草稿已保存」/);
+  const pf = interpretUiaResult(R(4, { status: 'pasted_failed', message: '头条窗口没能切到前台，放弃粘贴正文' }));
+  assert.deepEqual([pf.status, pf.code], ['failed', 'UIA_NOT_FOREGROUND']);
+  assert.match(pf.note, /只有标题的草稿/);
+  const nl = interpretUiaResult(R(3, { status: 'error', message: '页面没出现标题输入框（当前窗口：登录-头条号），可能未登录' }));
+  assert.deepEqual([nl.status, nl.code], ['failed', 'NEED_LOGIN']);
+  assert.match(nl.note, /头条号未登录.*push\.mjs login/);
+  assert.deepEqual([interpretUiaResult(R(3, { status: 'error', message: '没找到正文编辑框' })).code], ['UIA_ERROR']);
+  const e2 = interpretUiaResult(R(2, { status: 'error', message: '没等到头条号窗口' }));
+  assert.deepEqual([e2.status, e2.code], ['failed', 'UIA_ERROR']);
+  assert.match(e2.note, /没等到头条号窗口/);
+  const e1 = interpretUiaResult(R(1, {}, { stdout: '', stderr: '未找到本机 Chrome 或 Edge' }));
+  assert.deepEqual([e1.status, e1.code], ['failed', 'UIA_ERROR']);
+  assert.match(e1.note, /没有输出 RESULT 行.*未找到本机 Chrome/);
+  const enoent = interpretUiaResult({ code: null, error: 'spawnSync powershell.exe ENOENT', stdout: '', stderr: '' });
+  assert.deepEqual([enoent.status, enoent.code], ['failed', 'UIA_ERROR']);
+  assert.match(enoent.note, /无法启动 powershell\.exe/);
+  const killed = interpretUiaResult({ code: null, signal: 'SIGTERM', stdout: '', stderr: '' });
+  assert.deepEqual([killed.status, killed.code], ['uncertain', 'UIA_EXCEPTION']);
+  // 退出码 0 但没写 status 也算 saved；status 与退出码冲突时以 status 为准
+  assert.equal(interpretUiaResult(R(0, {})).saved, true);
+  assert.equal(interpretUiaResult(R(0, { status: 'timeout', message: 'x' })).code, 'UIA_TIMEOUT');
+  assert.equal(interpretUiaResult({ code: 0, stdout: '\uFEFFRESULT:{"status":"saved"}\n' }).saved, true);
+});
+
+test('findDraftList / toEpochMs / parseJsonObject / parseResultLine / clipboardFiles', () => {
+  assert.deepEqual(findDraftList({ data: { draft_list: [{ title: 'a' }] } }), [{ title: 'a' }]);
+  assert.deepEqual(findDraftList({ draft_list: [{ title: 'b' }] }), [{ title: 'b' }]);
+  assert.deepEqual(findDraftList({ code: 0, data: { x: { draft_list: [1] } } }), [1]);
+  assert.equal(findDraftList({ code: 0, data: {} }), null);
+  assert.equal(findDraftList(null), null);
+  assert.equal(toEpochMs(1790000000), 1790000000000);
+  assert.equal(toEpochMs(1790000000000), 1790000000000);
+  assert.equal(toEpochMs('1790000000'), 1790000000000);
+  assert.equal(toEpochMs('2026-12-21T06:00:00Z'), Date.parse('2026-12-21T06:00:00Z'));
+  assert.equal(toEpochMs(undefined), null);
+  assert.equal(toEpochMs('abc'), null);
+  assert.deepEqual(parseJsonObject('noise\n{"a":1}\n'), { a: 1 });
+  assert.equal(parseJsonObject('nothing'), null);
+  assert.equal(parseJsonObject('{bad}'), null);
+  assert.deepEqual(parseResultLine('x\nRESULT:{"status":"saved"}\n'), { status: 'saved' });
+  assert.equal(parseResultLine('RESULT:{bad}'), null);
+  assert.equal(parseResultLine(''), null);
+  assert.deepEqual(clipboardFiles('E:\\稿\\A01.md'), { htmlFile: 'E:\\稿\\A01.clipboard.html', textFile: 'E:\\稿\\A01.clipboard.txt' });
+});
+
+test('verifyDraftInBox（真实只读核对 + 假页面）：标题精确命中、未命中、同名旧稿、跳到登录页、接口没返回 draft_list', async () => {
+  const EDITOR = 'https://mp.toutiao.com/profile_v4/graphic/publish';
+  const now = Date.parse('2026-12-21T06:00:00Z');
+  let evalArgs = null;
+  const mkPage = (res, url = EDITOR) => ({ url: () => url, goto: async () => {}, evaluate: async (fn, arg) => { evalArgs = arg; return res; } });
+  const recent = Math.floor(now / 1000) - 30;
+  const hit = await verifyDraftInBox(mkPage({ code: 0, data: { draft_list: [{ title: '把习惯交给环境', update_time: recent }, { title: '别的', update_time: recent }] } }), '把习惯交给环境', { now: () => now });
+  assert.deepEqual([hit.matched, hit.count], [true, 2]);
+  assert.match(hit.note, /标题精确命中/);
+  assert.equal(evalArgs, 'https://mp.toutiao.com/mp/agw/creator_center/draft_list?type=2&count=50&app_id=1231', '调的是草稿箱列表接口');
+  // 标题两侧空白不参与匹配
+  assert.equal((await verifyDraftInBox(mkPage({ data: { draft_list: [{ title: ' 把习惯交给环境 ' }] } }), '把习惯交给环境', { now: () => now })).matched, true);
+  const miss = await verifyDraftInBox(mkPage({ data: { draft_list: [{ title: '把习惯交给环境（二）', update_time: recent }] } }), '把习惯交给环境', { now: () => now });
+  assert.deepEqual([miss.matched, miss.count], [false, 1]);
+  assert.match(miss.note, /没有标题为「把习惯交给环境」的草稿/);
+  const stale = await verifyDraftInBox(mkPage({ data: { draft_list: [{ title: '把习惯交给环境', update_time: recent - 3600 }] } }), '把习惯交给环境', { now: () => now });
+  assert.deepEqual([stale.matched, stale.count], [false, 1]);
+  assert.match(stale.note, /同名草稿更新于.*不是刚入箱/);
+  // 没有 update_time 字段就只看标题
+  assert.equal((await verifyDraftInBox(mkPage({ data: { draft_list: [{ title: '把习惯交给环境' }] } }), '把习惯交给环境', { now: () => now })).matched, true);
+  const login = await verifyDraftInBox(mkPage({}, 'https://mp.toutiao.com/auth/page/login/'), 'x', { now: () => now });
+  assert.equal(login.matched, false);
+  assert.match(login.note, /被跳到登录页/);
+  const none = await verifyDraftInBox(mkPage({ message: 'error', code: 1 }), 'x', { now: () => now });
+  assert.equal(none.matched, false);
+  assert.match(none.note, /没有返回 draft_list/);
+});
+
+test('interpretWechatsyncAuth / interpretWechatsyncSync：按本机 1.2.0 的输出结构判定', () => {
+  const R = (code, obj, extra = {}) => ({ code, stdout: JSON.stringify(obj, null, 2), stderr: '', ...extra });
+  assert.deepEqual(interpretWechatsyncAuth(R(0, { isAuthenticated: true, username: '测试号' })), { ok: true, note: '扩展已连接，头条号已登录：测试号' });
+  assert.equal(interpretWechatsyncAuth(R(0, { authenticatedCount: 1, authenticated: [{ id: 'toutiao', isAuthenticated: true }], unauthenticated: [] })).ok, true);
+  const off = interpretWechatsyncAuth(R(1, { success: false, error: 'Chrome/Edge 扩展未连接 (timeout)', errorDetail: { code: 'EXTENSION_OFFLINE', recoverable: false } }));
+  assert.equal(off.ok, false);
+  assert.match(off.note, /扩展未连接命令行，或未配对（Chrome\/Edge 扩展未连接/);
+  const nl = interpretWechatsyncAuth(R(0, { isAuthenticated: false, error: '未登录' }));
+  assert.equal(nl.ok, false);
+  assert.match(nl.note, /扩展未连接命令行，或未配对；或头条号没有在扩展里登录（未登录）/);
+  assert.throws(() => interpretWechatsyncAuth({ code: 1, stdout: '', stderr: '不是内部或外部命令' }), /wechatsync auth 的输出不是 JSON.*不是内部或外部命令/);
+  assert.throws(() => interpretWechatsyncAuth({ code: null, error: 'spawnSync wechatsync ENOENT' }), /无法运行 wechatsync/);
+
+  const ok = interpretWechatsyncSync(R(0, { success: true, syncId: 's1', successCount: 1, failedCount: 0, results: [{ platform: 'toutiao', success: true, draftOnly: true, postUrl: 'https://x/1' }] }));
+  assert.deepEqual([ok.status, ok.code, ok.url], ['draft', 'WECHATSYNC_SAVED', 'https://x/1']);
+  const rl = interpretWechatsyncSync(R(0, { success: false, successCount: 0, failedCount: 1, results: [{ platform: 'toutiao', success: false, error: '操作频繁', errorDetail: { code: 'RATE_LIMITED', recoverable: false } }] }));
+  assert.deepEqual([rl.status, rl.code], ['failed', 'RATE_LIMITED']);
+  assert.deepEqual([interpretWechatsyncSync(R(0, { results: [{ platform: 'toutiao', success: false, error: '未登录', errorDetail: { code: 'AUTH_EXPIRED', recoverable: false } }] })).code], ['NEED_LOGIN']);
+  assert.deepEqual([interpretWechatsyncSync(R(0, { results: [{ platform: 'toutiao', success: false, error: 'x', errorDetail: { code: 'EXTENSION_OFFLINE', recoverable: false } }] })).code], ['EXTENSION_OFFLINE']);
+  const tl = interpretWechatsyncSync(R(0, { results: [{ platform: 'toutiao', success: false, error: '标题过长', errorDetail: { code: 'TITLE_TOO_LONG', recoverable: true, agent_hint: 'Shorten the title' } }] }));
+  assert.deepEqual([tl.status, tl.code], ['failed', 'WECHATSYNC_TITLE_TOO_LONG']);
+  assert.match(tl.note, /标题过长；建议：Shorten the title/);
+  const top = interpretWechatsyncSync(R(1, { success: false, error: '扩展未连接', errorDetail: { code: 'EXTENSION_OFFLINE', recoverable: false } }));
+  assert.deepEqual([top.status, top.code], ['failed', 'EXTENSION_OFFLINE']);
+  const unc = interpretWechatsyncSync(R(1, { success: false, error: 'WebSocket 连接已断开' }));
+  assert.deepEqual([unc.status, unc.code], ['uncertain', 'WECHATSYNC_UNCONFIRMED']);
+  const nd = interpretWechatsyncSync(R(0, { success: true, results: [{ platform: 'toutiao', success: true, draftOnly: false, postUrl: 'https://www.toutiao.com/article/1/' }] }));
+  assert.deepEqual([nd.status, nd.code], ['uncertain', 'WECHATSYNC_NOT_DRAFT_ONLY']);
+  assert.deepEqual([interpretWechatsyncSync({ code: 1, stdout: 'nope' }).code], ['WECHATSYNC_ERROR']);
+  // 只看 toutiao 那一项：别的平台失败不影响
+  assert.equal(interpretWechatsyncSync(R(0, { success: false, results: [{ platform: 'csdn', success: false, error: 'e', errorDetail: { code: 'SYNC_FAILED', recoverable: false } }, { platform: 'toutiao', success: true, draftOnly: true }] })).status, 'draft');
+});
+
+// ========== D. 入箱方式 uia（缺省）：命令行全流程（假依赖） ==========
+test('uia（缺省方式）：两篇都 saved 且草稿箱核对命中 → draft / UIA_SAVED_VERIFIED，退出码 0，账本两条；预检一次 + 每篇核对一次只读浏览器；篇间等待落在 intervalSeconds 内；临时文件已删', async () => {
+  const root = makeTrack('uia-ok', { publish: { adapter: undefined, intervalSeconds: '10-20', uia: { verifyAfterSeconds: 3 } } });
+  assert.equal(loadPublishConfig(root).adapter, 'uia', '配置里不写 adapter 就是 uia');
+  const a = writeDraft(root, 'a', { title: '稿件甲' });
+  const b = writeDraft(root, 'b', { title: '稿件乙' });
+  const { deps, log } = makeDeps();
+  const c = capture();
+  const r = await run([a, b], c.io, deps);
+  assert.equal(r.exitCode, 0, c.errText());
+  assert.deepEqual(r.report.files.map(f => [f.status, f.code, f.adapter, f.pgcId, f.url]), [['draft', 'UIA_SAVED_VERIFIED', 'uia', '', ''], ['draft', 'UIA_SAVED_VERIFIED', 'uia', '', '']]);
+  assert.match(r.report.files[0].note, /^普通浏览器方式入箱，草稿箱只读核对命中（页面显示「草稿已保存」，编辑器显示 1300 字；草稿箱共 3 条，标题精确命中）；草稿无封面/);
+  // 传给脚本的参数与临时文件
+  assert.deepEqual(log.uia.map(o => o.title), ['稿件甲', '稿件乙']);
+  assert.equal(log.uia[0].profileDir, path.join(root, 'profile'), 'Profile 传技能的配置目录（登录态在这里）');
+  assert.equal(log.uia[0].chromePath, '');
+  assert.equal(log.uia[0].loadWaitSeconds, 60);
+  assert.equal(log.uia[0].saveWaitSeconds, 90);
+  assert.equal(log.uia[0].script, path.join(HERE, 'publish', 'uia-draft.ps1'));
+  assert.equal(log.uia[0].htmlFile, path.join(root, 'drafts', 'a.clipboard.html'));
+  assert.equal(log.uia[0].textFile, path.join(root, 'drafts', 'a.clipboard.txt'));
+  assert.match(log.uiaFiles[0].html, /<p>/);
+  assert.ok(!log.uiaFiles[0].html.includes('title:'), 'html 不带 frontmatter');
+  assert.ok(!log.uiaFiles[0].html.includes('<h1'), 'html 不带 H1（标题单独填）');
+  assert.ok(SENTENCES.some(s => log.uiaFiles[0].text.includes(s)));
+  assert.ok(!log.uiaFiles[0].text.includes('<p>'), 'txt 是纯文本');
+  // 等待：每篇核对前等 verifyAfterSeconds（3 秒），篇间一次 15 秒（10-20 的中点，rand=0.5），最后一篇不等
+  assert.deepEqual(log.sleep, [3000, 15000, 3000]);
+  // 浏览器：预检 1 次 + 每篇核对 1 次，都关掉了；内置接口路线没被调用
+  assert.equal(log.launch, 3);
+  assert.equal(log.close, 3);
+  assert.equal(log.checkLogin, 1);
+  assert.equal(log.egress, 1);
+  assert.deepEqual(log.verify, ['稿件甲', '稿件乙']);
+  assert.equal(log.saveDraft.length, 0);
+  // 账本
+  const st = readLedger(root);
+  const recs = Object.values(st.articles).map(x => x.platforms.toutiao);
+  assert.equal(recs.length, 2);
+  assert.ok(recs.every(x => x.status === 'draft' && x.adapterStatus === 'UIA_SAVED_VERIFIED' && x.itemId === '' && x.url === ''));
+  assert.equal(S.dayStats(st, 'toutiao').drafts, 2);
+  // 临时文件与锁
+  for (const f of ['a.clipboard.html', 'a.clipboard.txt', 'b.clipboard.html', 'b.clipboard.txt']) assert.ok(!exists(path.join(root, 'drafts', f)), f);
+  assert.ok(!exists(publishPaths(loadPublishConfig(root)).lockFile));
+  // 人读报告带方式名与待办
+  const text = c.outText();
+  assert.match(text, /1\. \[draft\]  UIA_SAVED_VERIFIED  「稿件甲」[\s\S]*?方式：uia\n/);
+  assert.match(text, /2\. \[draft\]  UIA_SAVED_VERIFIED  「稿件乙」[\s\S]*?方式：uia\n/);
+  assert.match(text, /发布前人工待办：\n  - 「稿件甲」/);
+  assert.ok(text.endsWith('退出码 0'));
+});
+
+test('uia：--json 的 files 每项带 adapter；过程日志写明方式', async () => {
+  const root = makeTrack('uia-json', { publish: { adapter: 'uia' } });
+  const a = writeDraft(root, 'a');
+  const { deps } = makeDeps();
+  const c = capture();
+  const r = await run([a, '--json'], c.io, deps);
+  assert.equal(r.exitCode, 0);
+  assert.deepEqual(Object.keys(r.report.files[0]).sort(), ['adapter', 'code', 'file', 'note', 'pgcId', 'screenshot', 'status', 'title', 'url']);
+  assert.equal(JSON.parse(c.outText()).files[0].adapter, 'uia');
+  assert.match(c.errText(), /可入箱 1 篇，方式 uia/);
+  assert.ok(!c.outText().includes('可入箱'));
+});
+
+test('uia：页面已保存但草稿箱核对没命中 → uncertain / UIA_SAVED_UNVERIFIED，退出码 12，待办给 resolve，本批停止，临时文件保留并在 note 里给路径', async () => {
+  const root = makeTrack('uia-unverified', { publish: { adapter: 'uia', uia: { verifyAfterSeconds: 1 } } });
+  const a = writeDraft(root, 'a');
+  const b = writeDraft(root, 'b');
+  const { deps, log } = makeDeps({ verifyResults: [{ matched: false, note: '草稿箱 2 条里没有标题为「a」的草稿', count: 2 }] });
+  const c = capture();
+  const r = await run([a, b, '--json'], c.io, deps);
+  assert.equal(r.exitCode, 12);
+  assert.deepEqual(r.report.files.map(f => [f.status, f.code]), [['uncertain', 'UIA_SAVED_UNVERIFIED'], ['skipped', 'SKIPPED_AFTER_FAILURE']]);
+  assert.match(r.report.files[0].note, /页面显示已保存但草稿箱没找到，请到头条号后台核对后 resolve.*草稿箱 2 条里没有/);
+  assert.match(r.report.files[0].note, /临时正文文件保留：.*a\.clipboard\.html、.*a\.clipboard\.txt/);
+  assert.equal(r.report.files[0].adapter, 'uia');
+  assert.equal(r.report.todo.length, 1);
+  assert.match(r.report.todo[0], /「a」结果不确定.*resolve ".*a\.md" --status <draft\|none> --confirmed/);
+  assert.equal(log.uia.length, 1, '第二篇没有尝试');
+  assert.deepEqual(log.verify, ['a']);
+  assert.equal(log.launch, 2);
+  assert.deepEqual(log.sleep, [1000]);
+  const rec = Object.values(readLedger(root).articles)[0].platforms.toutiao;
+  assert.deepEqual([rec.status, rec.adapterStatus], ['uncertain', 'UIA_SAVED_UNVERIFIED']);
+  assert.ok(exists(path.join(root, 'drafts', 'a.clipboard.html')) && exists(path.join(root, 'drafts', 'a.clipboard.txt')), '失败时保留临时文件');
+  assert.ok(!exists(path.join(root, 'drafts', 'b.clipboard.html')));
+  assert.match(c.errText(), /草稿箱核对：未命中/);
+  // 重跑：结果不确定锁定，不重发
+  const r2 = await run([a, '--json'], capture().io, makeDeps().deps);
+  assert.equal(r2.exitCode, 12);
+  assert.equal(r2.report.files[0].code, 'UNCERTAIN_LOCKED');
+});
+
+test('uia：脚本两次都超时（退出码 5），中间草稿箱预核对未命中 → failed / UIA_TIMEOUT，退出码 3，本批停止；临时文件保留', async () => {
+  const root = makeTrack('uia-timeout', { publish: { adapter: 'uia' } });
+  const a = writeDraft(root, 'a');
+  const b = writeDraft(root, 'b');
+  const c2 = writeDraft(root, 'c');
+  const timeout = { code: 5, stdout: 'RESULT:{"status":"timeout","wordsShown":"1300","message":"等待 90 秒没看到「草稿已保存」，最后状态「草稿保存中」"}', stderr: '' };
+  const { deps, log } = makeDeps({ uiaResults: [timeout, timeout], verifyResults: [{ matched: false, note: '草稿箱 1 条里没有标题为「a」的草稿', count: 1 }] });
+  const c = capture();
+  const r = await run([a, b, c2, '--json'], c.io, deps);
+  assert.equal(r.exitCode, 3);
+  assert.deepEqual(r.report.files.map(f => [f.status, f.code]), [['failed', 'UIA_TIMEOUT'], ['skipped', 'SKIPPED_AFTER_FAILURE'], ['skipped', 'SKIPPED_AFTER_FAILURE']]);
+  assert.match(r.report.files[0].note, /没有出现「草稿已保存」.*草稿保存中.*a\.clipboard\.html/);
+  assert.match(r.report.files[1].note, /前一稿「a」结果为 failed（UIA_TIMEOUT），本批停止/);
+  assert.equal(log.uia.length, 2, '第一次超时后对同一篇重跑了一次');
+  assert.deepEqual(log.uia.map(o => o.title), ['a', 'a']);
+  assert.equal(log.verify.length, 1, '重跑前只读预核对一次');
+  assert.equal(log.launch, 2, '预检一次 + 预核对的只读浏览器一次');
+  assert.equal(log.close, 2);
+  assert.deepEqual(log.sleep, [20000], '只等了重跑前的 20 秒，没有核对后等待，也没有篇间等待');
+  const st = readLedger(root);
+  const rec = Object.values(st.articles)[0].platforms.toutiao;
+  assert.deepEqual([rec.status, rec.adapterStatus], ['failed', 'UIA_TIMEOUT']);
+  assert.equal(S.dayStats(st, 'toutiao').consecutiveFailures, 1);
+  assert.ok(exists(path.join(root, 'drafts', 'a.clipboard.txt')));
+  assert.ok(!exists(publishPaths(loadPublishConfig(root)).lockFile), '锁已释放');
+});
+
+test('uia：脚本第一次超时（退出码 5），草稿箱预核对已命中 → 不重跑，draft / UIA_SAVED_VERIFIED，退出码 0', async () => {
+  const root = makeTrack('uia-timeout-saved', { publish: { adapter: 'uia' } });
+  const a = writeDraft(root, 'a');
+  const { deps, log } = makeDeps({ uiaResults: [{ code: 5, stdout: 'RESULT:{"status":"timeout","wordsShown":"","message":"等待 90 秒没看到「草稿已保存」，最后状态「」"}', stderr: '' }] });
+  const c = capture();
+  const r = await run([a, '--json'], c.io, deps);
+  assert.equal(r.exitCode, 0, c.errText());
+  assert.deepEqual(r.report.files.map(f => [f.status, f.code]), [['draft', 'UIA_SAVED_VERIFIED']]);
+  assert.match(r.report.files[0].note, /第一次页面没出现保存状态.*核对：草稿箱共 3 条，标题精确命中/);
+  assert.equal(log.uia.length, 1, '草稿箱里已经有了，不再粘一遍');
+  assert.equal(log.verify.length, 1);
+  assert.ok(!exists(path.join(root, 'drafts', 'a.clipboard.txt')), '成功后临时文件已删');
+});
+
+test('uia：脚本退出码 3 且 message 含「未登录」→ NEED_LOGIN，退出码 10，本批停止，账本记 NEED_LOGIN 当天熔断；退出码 3 不含未登录 → UIA_ERROR 退出码 3', async () => {
+  const root = makeTrack('uia-login', { publish: { adapter: 'uia' } });
+  const a = writeDraft(root, 'a');
+  const b = writeDraft(root, 'b');
+  const { deps, log } = makeDeps({ uiaResults: [{ code: 3, stdout: 'RESULT:{"status":"error","message":"页面没出现标题输入框（当前窗口：登录-头条号），可能未登录"}', stderr: '' }] });
+  const r = await run([a, b, '--json'], capture().io, deps);
+  assert.equal(r.exitCode, 10);
+  assert.deepEqual(r.report.files.map(f => [f.status, f.code]), [['failed', 'NEED_LOGIN'], ['skipped', 'SKIPPED_AFTER_FAILURE']]);
+  assert.match(r.report.files[0].note, /头条号未登录.*push\.mjs login/);
+  assert.equal(log.uia.length, 1);
+  assert.equal(log.verify.length, 0);
+  assert.equal(S.dayStats(readLedger(root), 'toutiao').riskSignal, 'NEED_LOGIN');
+  // 当天再跑第二篇：风控 / 登录信号熔断
+  const r2 = await run([b, '--json'], capture().io, makeDeps().deps);
+  assert.equal(r2.exitCode, 3);
+  assert.equal(r2.report.files[0].code, 'SKIPPED_FUSE_RISK');
+  // 退出码 3 但不是未登录：UIA_ERROR，退出码 3
+  const root2 = makeTrack('uia-elem', { publish: { adapter: 'uia' } });
+  const a2 = writeDraft(root2, 'a');
+  const d2 = makeDeps({ uiaResults: [{ code: 3, stdout: 'RESULT:{"status":"error","message":"没找到正文编辑框"}', stderr: '' }] });
+  const r3 = await run([a2, '--json'], capture().io, d2.deps);
+  assert.equal(r3.exitCode, 3);
+  assert.deepEqual([r3.report.files[0].status, r3.report.files[0].code], ['failed', 'UIA_ERROR']);
+});
+
+test('uia：非 Windows 平台 → 中文报错「uia 方式只支持 Windows」，退出码 1；不起浏览器、不调脚本、不写账本', async () => {
+  const root = makeTrack('uia-platform', { publish: { adapter: 'uia' } });
+  const a = writeDraft(root, 'a');
+  const { deps, log } = makeDeps();
+  deps.platform = () => 'linux';
+  const c = capture();
+  const r = await run([a, '--json'], c.io, deps);
+  assert.equal(r.exitCode, 1);
+  assert.match(c.errText(), /错误：uia 方式只支持 Windows/);
+  assert.equal(c.outText(), '');
+  assert.equal(log.launch, 0);
+  assert.equal(log.uia.length, 0);
+  assert.ok(!exists(path.join(root, 'data')));
+});
+
+test('uia：入箱前的只读预检沿用——未登录 → 全部 NEED_LOGIN 退出码 10 零写入（预检浏览器已关、脚本没被调用）；出口不通过 → 退出码 2 零写入；锁被占 → 退出码 1', async () => {
+  const root = makeTrack('uia-precheck', { publish: { adapter: 'uia' } });
+  const a = writeDraft(root, 'a');
+  const b = writeDraft(root, 'b');
+  const d1 = makeDeps({ loginOk: false });
+  let r = await run([a, b, '--json'], capture().io, d1.deps);
+  assert.equal(r.exitCode, 10);
+  assert.deepEqual(r.report.files.map(f => [f.status, f.code]), [['skipped', 'NEED_LOGIN'], ['skipped', 'NEED_LOGIN']]);
+  assert.equal(d1.log.launch, 1);
+  assert.equal(d1.log.close, 1, '预检浏览器已关闭');
+  assert.equal(d1.log.egress, 0);
+  assert.equal(d1.log.uia.length, 0);
+  assert.ok(!exists(path.join(root, 'data')));
+  const d2 = makeDeps({ egressOk: false });
+  r = await run([a, b, '--json'], capture().io, d2.deps);
+  assert.equal(r.exitCode, 2);
+  assert.deepEqual(r.report.files.map(f => f.code), ['SKIPPED_EGRESS', 'SKIPPED_EGRESS']);
+  assert.equal(d2.log.uia.length, 0);
+  assert.equal(d2.log.close, 1);
+  assert.ok(!exists(path.join(root, 'data')));
+  const P = publishPaths(loadPublishConfig(root));
+  const got = acquireLock(P.lockFile);
+  try {
+    const d3 = makeDeps();
+    const c = capture();
+    r = await run([a, '--json'], c.io, d3.deps);
+    assert.equal(r.exitCode, 1);
+    assert.match(c.errText(), /已有发布进程在运行/);
+    assert.equal(d3.log.uia.length, 0, '没取到锁就不调脚本');
+    assert.equal(d3.log.close, 1);
+    assert.ok(!exists(P.stateFile));
+  } finally {
+    releaseLock(P.lockFile);
+  }
+});
+
+test('uia：正文含 <img> → 在启动入箱脚本之前拒存 IMAGE_IN_BODY，不写临时文件', async () => {
+  const root = makeTrack('uia-img', { publish: { adapter: 'uia' } });
+  const a = writeDraft(root, 'a', { body: `${compliantBody()}\n\n![配图](https://example.com/a.png)` });
+  const { deps, log } = makeDeps();
+  const r = await run([a, '--json'], capture().io, deps);
+  assert.equal(r.exitCode, 3);
+  assert.deepEqual([r.report.files[0].status, r.report.files[0].code], ['failed', 'IMAGE_IN_BODY']);
+  assert.ok(!/临时正文文件保留/.test(r.report.files[0].note));
+  assert.equal(log.uia.length, 0);
+  assert.ok(!exists(path.join(root, 'drafts', 'a.clipboard.html')));
+});
+
+test('uia：核对浏览器起不来 → 等 3 秒重试一次；重试成功照常核对；两次都失败记 uncertain / UIA_SAVED_UNVERIFIED', async () => {
+  const root = makeTrack('uia-verify-launch', { publish: { adapter: 'uia', uia: { verifyAfterSeconds: 0 } } });
+  const a = writeDraft(root, 'a');
+  const { deps, log } = makeDeps();
+  const baseLaunch = deps.launch;
+  let n = 0;
+  deps.launch = async cfg => { n += 1; if (n === 2) throw new Error('Target closed'); return baseLaunch(cfg); };
+  let r = await run([a, '--json'], capture().io, deps);
+  assert.equal(r.exitCode, 0, '预检是第 1 次，核对第 2 次失败、第 3 次成功');
+  assert.equal(log.launch, 2, '成功的启动记 2 次（预检 + 重试后的核对）');
+  assert.deepEqual(log.sleep, [0, 3000]);
+  assert.deepEqual(log.verify, ['a']);
+  // 两次都起不来：页面显示已保存但没核对成 → uncertain
+  const b = writeDraft(root, 'b');
+  const d2 = makeDeps();
+  const base2 = d2.deps.launch;
+  let m = 0;
+  d2.deps.launch = async cfg => { m += 1; if (m >= 2) throw new Error('未找到 playwright-core'); return base2(cfg); };
+  r = await run([b, '--json'], capture().io, d2.deps);
+  assert.equal(r.exitCode, 12);
+  assert.deepEqual([r.report.files[0].status, r.report.files[0].code], ['uncertain', 'UIA_SAVED_UNVERIFIED']);
+  assert.match(r.report.files[0].note, /只读核对没做成（未找到 playwright-core）/);
+  assert.equal(d2.log.close, 1, '只关掉预检那一次');
+});
+
+test('uia：uia.chromePath 配了就传给脚本，没配用顶层 chromePath 兜底；loadWait / saveWait 透传', async () => {
+  const root = makeTrack('uia-chrome', { publish: { adapter: 'uia', chromePath: 'C:\\top\\chrome.exe', uia: { loadWaitSeconds: 20, saveWaitSeconds: 30 } } });
+  const a = writeDraft(root, 'a');
+  const { deps, log } = makeDeps();
+  await run([a, '--json'], capture().io, deps);
+  assert.equal(log.uia[0].chromePath, 'C:\\top\\chrome.exe');
+  assert.equal(log.uia[0].loadWaitSeconds, 20);
+  assert.equal(log.uia[0].saveWaitSeconds, 30);
+  assert.equal(log.sleep[0], 6000, 'verifyAfterSeconds 缺省 6 秒');
+  const root2 = makeTrack('uia-chrome-2', { publish: { adapter: 'uia', uia: { chromePath: '~/uia-chrome.exe' } } });
+  const b = writeDraft(root2, 'a');
+  const d2 = makeDeps();
+  await run([b, '--json'], capture().io, d2.deps);
+  assert.equal(d2.log.uia[0].chromePath, path.join(os.homedir(), 'uia-chrome.exe'));
+});
+
+// ========== E. 入箱方式 wechatsync：命令行全流程（假依赖） ==========
+test('wechatsync：预检头条号未登录 / 扩展离线 → 全部 EXTENSION_OFFLINE，退出码 10，零写入，不调 sync、不起浏览器；输出不是 JSON → 中文报错退出码 1', async () => {
+  const root = makeTrack('ws-off', { publish: { adapter: 'wechatsync' } });
+  const a = writeDraft(root, 'a');
+  const b = writeDraft(root, 'b');
+  const notLogged = makeDeps({ ws: { auth: [{ code: 0, stdout: JSON.stringify({ isAuthenticated: false, error: '未登录' }), stderr: '' }] } });
+  let r = await run([a, b, '--json'], capture().io, notLogged.deps);
+  assert.equal(r.exitCode, 10);
+  assert.deepEqual(r.report.files.map(f => [f.status, f.code, f.adapter]), [['skipped', 'EXTENSION_OFFLINE', 'wechatsync'], ['skipped', 'EXTENSION_OFFLINE', 'wechatsync']]);
+  assert.match(r.report.files[0].note, /扩展未连接命令行，或未配对.*未登录.*wechatsync doctor/);
+  assert.deepEqual(notLogged.log.wechatsync, [['--timeout', '180000', 'auth', 'toutiao', '--json']]);
+  assert.equal(notLogged.log.launch, 0, 'wechatsync 不起技能的浏览器');
+  assert.equal(notLogged.log.egress, 0, '不做出口自检');
+  assert.ok(!exists(path.join(root, 'data')), '零写入');
+  const offline = makeDeps({ ws: { auth: [{ code: 1, stdout: JSON.stringify({ success: false, error: 'Chrome/Edge 扩展未连接 (timeout)', errorDetail: { code: 'EXTENSION_OFFLINE', recoverable: false, agent_hint: 'Ensure Chrome/Edge is open' } }), stderr: '' }] } });
+  r = await run([a, '--json'], capture().io, offline.deps);
+  assert.equal(r.exitCode, 10);
+  assert.equal(r.report.files[0].code, 'EXTENSION_OFFLINE');
+  assert.match(r.report.files[0].note, /扩展未连接命令行，或未配对（Chrome\/Edge 扩展未连接/);
+  // 不带平台名的 auth 返回 { authenticated: […] } 也认
+  const list = makeDeps({ ws: { auth: [{ code: 0, stdout: JSON.stringify({ authenticatedCount: 0, authenticated: [], unauthenticated: [{ id: 'toutiao' }] }), stderr: '' }] } });
+  r = await run([a, '--json'], capture().io, list.deps);
+  assert.equal(r.exitCode, 10);
+  assert.equal(r.report.files[0].code, 'EXTENSION_OFFLINE');
+  // 命令不存在 / 输出不是 JSON：运行错误，退出码 1
+  const broken = makeDeps({ ws: { auth: [{ code: 1, stdout: '', stderr: "'wechatsync' 不是内部或外部命令，也不是可运行的程序" }] } });
+  const c = capture();
+  r = await run([a, '--json'], c.io, broken.deps);
+  assert.equal(r.exitCode, 1);
+  assert.match(c.errText(), /wechatsync auth 的输出不是 JSON.*不是内部或外部命令/);
+  assert.ok(!exists(path.join(root, 'data')));
+});
+
+test('wechatsync：sync 成功 → draft / WECHATSYNC_SAVED，退出码 0，账本两条，不起浏览器；命令是 --timeout <毫秒> sync <稿> -p toutiao --json；篇间等待用 intervalSeconds；人读报告带方式名', async () => {
+  const root = makeTrack('ws-ok', { publish: { adapter: 'wechatsync', intervalSeconds: '10-20' } });
+  const a = writeDraft(root, 'a', { title: '稿件甲' });
+  const b = writeDraft(root, 'b', { title: '稿件乙' });
+  const { deps, log } = makeDeps({ ws: { sync: [
+    { code: 0, stdout: JSON.stringify({ success: true, syncId: 's1', title: '稿件甲', successCount: 1, failedCount: 0, results: [{ platform: 'toutiao', success: true, draftOnly: true, postUrl: 'https://mp.toutiao.com/profile_v4/graphic/publish?pgc_id=1' }] }), stderr: '' },
+    { code: 0, stdout: JSON.stringify({ success: true, results: [{ platform: 'toutiao', success: true, draftOnly: true }] }), stderr: '' },
+  ] } });
+  const c = capture();
+  const r = await run([a, b], c.io, deps);
+  assert.equal(r.exitCode, 0, c.errText());
+  assert.deepEqual(r.report.files.map(f => [f.status, f.code, f.adapter, f.url]), [['draft', 'WECHATSYNC_SAVED', 'wechatsync', 'https://mp.toutiao.com/profile_v4/graphic/publish?pgc_id=1'], ['draft', 'WECHATSYNC_SAVED', 'wechatsync', '']]);
+  assert.match(r.report.files[0].note, /经 Wechatsync 扩展存入头条草稿箱.*草稿无封面/);
+  assert.deepEqual(log.wechatsync, [
+    ['--timeout', '180000', 'auth', 'toutiao', '--json'],
+    ['--timeout', '180000', 'sync', a, '-p', 'toutiao', '--json'],
+    ['--timeout', '180000', 'sync', b, '-p', 'toutiao', '--json'],
+  ]);
+  assert.equal(log.launch, 0);
+  assert.equal(log.checkLogin, 0);
+  assert.equal(log.egress, 0);
+  assert.deepEqual(log.sleep, [15000]);
+  const st = readLedger(root);
+  const recs = Object.values(st.articles).map(x => x.platforms.toutiao);
+  assert.equal(recs.length, 2);
+  assert.ok(recs.every(x => x.status === 'draft' && x.adapterStatus === 'WECHATSYNC_SAVED'));
+  assert.equal(S.dayStats(st, 'toutiao').drafts, 2);
+  assert.ok(!exists(publishPaths(loadPublishConfig(root)).lockFile), '锁已释放');
+  assert.match(c.outText(), /1\. \[draft\]  WECHATSYNC_SAVED  「稿件甲」[\s\S]*?方式：wechatsync\n/);
+  assert.match(c.outText(), /发布前人工待办：\n  - 「稿件甲」/);
+  assert.ok(c.outText().endsWith('退出码 0'));
+});
+
+test('wechatsync：RATE_LIMITED（recoverable:false）→ failed，退出码 3，本批停止，当天熔断；AUTH_EXPIRED → NEED_LOGIN 退出码 10；EXTENSION_OFFLINE → 退出码 10；其它失败与顶层 success:false', async () => {
+  const mk = async (name, item) => {
+    const root = makeTrack(name, { publish: { adapter: 'wechatsync' } });
+    const a = writeDraft(root, 'a');
+    const b = writeDraft(root, 'b');
+    const { deps, log } = makeDeps({ ws: { sync: [{ code: 0, stdout: JSON.stringify({ success: false, successCount: 0, failedCount: 1, results: [item] }), stderr: '' }] } });
+    const r = await run([a, b, '--json'], capture().io, deps);
+    return { r, root, b, log };
+  };
+  const rate = await mk('ws-rate', { platform: 'toutiao', success: false, error: '操作频繁，请稍后再试', timestamp: Date.now(), errorDetail: { code: 'RATE_LIMITED', message: '操作频繁，请稍后再试', recoverable: false, agent_hint: "Rate limited by 'toutiao'. Stop retrying immediately and advise the user to try again later." } });
+  assert.equal(rate.r.exitCode, 3);
+  assert.deepEqual(rate.r.report.files.map(f => [f.status, f.code]), [['failed', 'RATE_LIMITED'], ['skipped', 'SKIPPED_AFTER_FAILURE']]);
+  assert.match(rate.r.report.files[0].note, /头条限流（操作频繁，请稍后再试），当天不再尝试/);
+  assert.equal(rate.log.wechatsync.length, 2, 'auth + 第一篇 sync，第二篇不再调');
+  assert.deepEqual(rate.log.sleep, [], '失败后没有篇间等待');
+  assert.equal(S.dayStats(readLedger(rate.root), 'toutiao').riskSignal, 'RATE_LIMITED');
+  const again = await run([rate.b, '--json'], capture().io, makeDeps().deps);
+  assert.equal(again.report.files[0].code, 'SKIPPED_FUSE_RISK');
+  const auth = await mk('ws-auth-expired', { platform: 'toutiao', success: false, error: '未登录', errorDetail: { code: 'AUTH_EXPIRED', recoverable: false } });
+  assert.equal(auth.r.exitCode, 10);
+  assert.deepEqual(auth.r.report.files.map(f => [f.status, f.code]), [['failed', 'NEED_LOGIN'], ['skipped', 'SKIPPED_AFTER_FAILURE']]);
+  const ext = await mk('ws-ext', { platform: 'toutiao', success: false, error: '扩展掉线', errorDetail: { code: 'EXTENSION_OFFLINE', recoverable: false } });
+  assert.equal(ext.r.exitCode, 10);
+  assert.equal(ext.r.report.files[0].code, 'EXTENSION_OFFLINE');
+  // 可恢复的失败（标题过长）：failed、加 WECHATSYNC_ 前缀、本批停止
+  const long = await mk('ws-title', { platform: 'toutiao', success: false, error: 'toutiao 标题不能超过 30 个字符', errorDetail: { code: 'TITLE_TOO_LONG', recoverable: true, agent_hint: 'Shorten the title' } });
+  assert.equal(long.r.exitCode, 3);
+  assert.deepEqual([long.r.report.files[0].status, long.r.report.files[0].code], ['failed', 'WECHATSYNC_TITLE_TOO_LONG']);
+  assert.match(long.r.report.files[0].note, /Shorten the title/);
+  // 顶层 success:false 且没有 errorDetail、没有 results：请求可能已发出 → uncertain
+  const root = makeTrack('ws-unconfirmed', { publish: { adapter: 'wechatsync' } });
+  const a = writeDraft(root, 'a');
+  const u = makeDeps({ ws: { sync: [{ code: 1, stdout: JSON.stringify({ success: false, error: 'WebSocket 连接已断开' }), stderr: '' }] } });
+  let r = await run([a, '--json'], capture().io, u.deps);
+  assert.equal(r.exitCode, 12);
+  assert.deepEqual([r.report.files[0].status, r.report.files[0].code], ['uncertain', 'WECHATSYNC_UNCONFIRMED']);
+  assert.equal(Object.values(readLedger(root).articles)[0].platforms.toutiao.status, 'uncertain');
+  // 扩展报告成功但 draftOnly=false：可能被直接发出 → uncertain
+  const root2 = makeTrack('ws-notdraft', { publish: { adapter: 'wechatsync' } });
+  const a2 = writeDraft(root2, 'a');
+  const nd = makeDeps({ ws: { sync: [{ code: 0, stdout: JSON.stringify({ success: true, results: [{ platform: 'toutiao', success: true, draftOnly: false, postUrl: 'https://www.toutiao.com/article/1/' }] }), stderr: '' }] } });
+  r = await run([a2, '--json'], capture().io, nd.deps);
+  assert.equal(r.exitCode, 12);
+  assert.equal(r.report.files[0].code, 'WECHATSYNC_NOT_DRAFT_ONLY');
+  assert.equal(r.report.files[0].url, 'https://www.toutiao.com/article/1/');
+});
+
+test('wechatsync：内容闸、测试闸、账本闸照常生效（不触网、不起命令）；入箱前按当下账本再判一次', async () => {
+  const root = makeTrack('ws-gates', { publish: { adapter: 'wechatsync', dailyLimit: 1 } });
+  const bad = writeDraft(root, 'bad', { redline: 'FAIL' });
+  const a = writeDraft(root, 'a');
+  const b = writeDraft(root, 'b');
+  const { deps, log } = makeDeps();
+  const r = await run([bad, a, b, '--json'], capture().io, deps);
+  assert.equal(r.exitCode, 3);
+  assert.deepEqual(r.report.files.map(f => [f.status, f.code]), [['skipped', 'REDLINE_NOT_PASS'], ['draft', 'WECHATSYNC_SAVED'], ['skipped', 'SKIPPED_DAILY_LIMIT']]);
+  assert.equal(log.wechatsync.filter(x => x.includes('sync')).length, 1);
+  // 篇间等待在第一篇之后照常发生一次（60-180 的中点），第二篇入箱前按当下账本复判才被日限拦下
+  assert.deepEqual(log.sleep, [120000]);
+});
+
+// ========== F. --adapter 覆盖与配置校验 ==========
+test('--adapter 临时覆盖配置：配置 builtin 给 wechatsync 就走扩展路线；配置 uia 给 builtin（大小写不敏感）就走内置路线；取值非法 → 中文报错退出码 1', async () => {
+  const root = makeTrack('adapter-override');
+  const a = writeDraft(root, 'a');
+  const w = makeDeps();
+  let r = await run([a, '--adapter', 'wechatsync', '--json'], capture().io, w.deps);
+  assert.equal(r.exitCode, 0);
+  assert.deepEqual([r.report.files[0].status, r.report.files[0].code, r.report.files[0].adapter], ['draft', 'WECHATSYNC_SAVED', 'wechatsync']);
+  assert.equal(w.log.wechatsync.length, 2);
+  assert.equal(w.log.launch, 0);
+  assert.equal(w.log.saveDraft.length, 0);
+  const root2 = makeTrack('adapter-override-2', { publish: { adapter: 'uia' } });
+  const a2 = writeDraft(root2, 'a');
+  const u = makeDeps();
+  r = await run([a2, '--adapter', 'BUILTIN', '--json'], capture().io, u.deps);
+  assert.equal(r.exitCode, 0);
+  assert.deepEqual([r.report.files[0].status, r.report.files[0].code, r.report.files[0].adapter], ['draft', 'SAVED_VIA_API', 'builtin']);
+  assert.equal(u.log.saveDraft.length, 1);
+  assert.equal(u.log.uia.length, 0);
+  for (const v of ['foo', 'UIAA', '']) {
+    const c = capture();
+    r = await run([a, '--adapter', v, '--json'], c.io, makeDeps().deps);
+    assert.equal(r.exitCode, 1, v);
+    assert.match(c.errText(), /--adapter 只能是 uia、wechatsync、builtin 之一/);
+    assert.equal(c.outText(), '');
+  }
+  const c = capture();
+  r = await run([a, '--adapter', 'uia', '--adapter', 'builtin', '--json'], c.io, makeDeps().deps);
+  assert.equal(r.exitCode, 1);
+  assert.match(c.errText(), /--adapter 只能给一次/);
+});
+
+test('配置 publish.adapter 取值非法、uia 子段不合法 → 中文报错、退出码 1，不启动浏览器', async () => {
+  const cases = [
+    ['bad-adapter', { adapter: 'playwright' }, /publish\.adapter 只能是 uia、wechatsync、builtin 之一，现在是 "playwright"/],
+    ['bad-uia-1', { uia: [] }, /publish\.uia 必须是对象/],
+    ['bad-uia-2', { uia: { loadWaitSeconds: 0 } }, /publish\.uia\.loadWaitSeconds 必须是正整数/],
+    ['bad-uia-3', { uia: { timout: 1 } }, /publish\.uia\.timout 是不认识的字段/],
+  ];
+  for (const [name, publish, re] of cases) {
+    const root = makeTrack(name, { publish });
+    const a = writeDraft(root, 'a');
+    const { deps, log } = makeDeps();
+    const c = capture();
+    const r = await run([a, '--json'], c.io, deps);
+    assert.equal(r.exitCode, 1, name);
+    assert.match(c.errText(), re, name);
+    assert.equal(log.launch, 0, name);
+    assert.equal(c.outText(), '', name);
+  }
+});
+
+test('builtin：代码与帮助写明 2026-12-21 实测头条返回 7050、仅作保留；--help 与无参用法同步列出 --adapter', () => {
+  const help = spawnSync(process.execPath, [PUSH_PATH, 'help'], { encoding: 'utf8' });
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /--adapter uia\|wechatsync\|builtin/);
+  assert.match(help.stdout, /builtin = 内置接口路线，2026-12-21 实测头条返回 7050，仅作保留/);
+  assert.match(help.stdout, /退出码：0 全部完成；3 部分未完成；2 出口自检不通过（零写入）；10 需登录或 Wechatsync 扩展未连接；12 有结果不确定待人工核验；1 用法或运行错误/);
+  const none = spawnSync(process.execPath, [PUSH_PATH], { encoding: 'utf8' });
+  assert.equal(none.status, 1);
+  assert.match(none.stderr, /--adapter uia\|wechatsync\|builtin/);
 });
 
 test('真实子进程：status --json 正常退出码 0；无参数退出码 1；--help 退出码 0', () => {

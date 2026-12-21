@@ -1,5 +1,5 @@
 {
-  "_comment": "轨道参数。perLine：每次运行常青稿各线各写几篇；reuse：常青稿查重与轮换天数（topicDays 同选题、groupDays 同小主题组、streakDays 同骨架同钩子连续上限）；hot：热点稿（perDay 每次几篇、categories 类别表按日轮换、categoryRepeatDays 同类别间隔、freshDays 事实卡里至少一条要落在这个天数内、minFacts 事实卡最少条数）；publish：入头条草稿箱（profileDir 技能专用浏览器配置目录、dataDir 账本目录、dailyLimit 每日入草稿上限、requireTestOk 没有TEST_OK时只写稿不入箱）；title 与 body：标题字数、叙述性正文字数区间。",
+  "_comment": "轨道参数。perLine：每次运行常青稿各线各写几篇；reuse：常青稿查重与轮换天数（topicDays 同选题、groupDays 同小主题组、streakDays 同骨架同钩子连续上限）；hot：热点稿（perDay 每次几篇、categories 类别表按日轮换、categoryRepeatDays 同类别间隔、freshDays 事实卡里至少一条要落在这个天数内、minFacts 事实卡最少条数）；publish：入头条草稿箱（adapter 入箱方式：uia 普通浏览器方式，仅 Windows；profileDir 技能专用浏览器配置目录；dataDir 账本目录；dailyLimit 每日入草稿上限；requireTestOk 没有TEST_OK时只写稿不入箱；uia 方式的等待秒数）；title 与 body：标题字数、叙述性正文字数区间。",
   "perLine": { "A": 1, "B": 1 },
   "reuse": { "topicDays": 90, "groupDays": 7, "streakDays": 2 },
   "hot": {
@@ -10,6 +10,7 @@
     "minFacts": 3
   },
   "publish": {
+    "adapter": "uia",
     "dataDir": "~/.moshuo-toutiao-publish",
     "profileDir": "~/.moshuo-toutiao-publish/chrome-profile",
     "chromePath": "",
@@ -19,6 +20,7 @@
     "maxConsecutiveFailures": 2,
     "intervalSeconds": "60-180",
     "requireTestOk": true,
+    "uia": { "chromePath": "", "loadWaitSeconds": 60, "saveWaitSeconds": 90, "verifyAfterSeconds": 6 },
     "egress": {
       "probeUrls": ["https://myip.ipip.net", "https://4.ipw.cn"],
       "geoUrl": "http://ip-api.com/json/{ip}?fields=status,message,countryCode,country,regionName,city,isp,hosting,proxy",
