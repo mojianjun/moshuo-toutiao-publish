@@ -79,10 +79,31 @@ function Get-SkillProfilePids {
   return ,$out
 }
 function Close-SkillWindows {
-  $pids = Get-SkillProfilePids
-  foreach ($p in (Get-Process -Name chrome -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -match '头条号' })) {
-    if ($pids -contains $p.Id) { [void]$p.CloseMainWindow() }
-  }
+  # 关掉技能专用浏览器的全部可见窗口（不只是标题含「头条号」的：残留的空白窗口会让进程不退出、占着配置目录，
+  # 后面的只读核对就起不来），等它退出；退不出再结束进程；最后留几秒让配置目录解锁，避免紧接着的启动读不到页面
+  $script:skillPidsForClose = Get-SkillProfilePids
+  if ($script:skillPidsForClose.Count -eq 0) { return }
+  try {
+    if (-not ('UiaCloseWin' -as [type])) {
+      Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public class UiaCloseWin {
+  public delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr w, IntPtr l);
+}
+"@
+    }
+    $cb = [UiaCloseWin+EnumProc]{ param($hw, $l) $pp = [uint32]0; [void][UiaCloseWin]::GetWindowThreadProcessId($hw, [ref]$pp); if ($script:skillPidsForClose -contains [int]$pp -and [UiaCloseWin]::IsWindowVisible($hw)) { [void][UiaCloseWin]::PostMessage($hw, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }; return $true }
+    [void][UiaCloseWin]::EnumWindows($cb, [IntPtr]::Zero)
+  } catch {}
+  $deadline = (Get-Date).AddSeconds(8)
+  while ((Get-Date) -lt $deadline -and (Get-SkillProfilePids).Count -gt 0) { Start-Sleep -Milliseconds 500 }
+  foreach ($left in (Get-SkillProfilePids)) { Stop-Process -Id $left -Force -ErrorAction SilentlyContinue }
+  Start-Sleep -Seconds 2
 }
 function Find-Element($win, [scriptblock]$test) {
   foreach ($e in $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $trueCond)) {

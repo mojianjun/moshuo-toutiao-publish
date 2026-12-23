@@ -1,6 +1,6 @@
 {
   "name": "moshuo-toutiao-publish",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "private": true,
   "description": "莫说科技头条稿技能：常青稿与热点稿两条车道，写稿、机检、独立盲测，普通浏览器方式只存草稿入头条草稿箱",
   "license": "MIT",

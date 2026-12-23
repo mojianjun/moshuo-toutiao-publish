@@ -38,13 +38,44 @@ async function egressIpInPage(page, cfg, timeoutMs = 12000) {
   return { ip: '', source: '' };
 }
 
-/** 归属查询（直连，不经任何代理）。fetchImpl 可注入以便测试。 */
+/** 把不同归属查询服务的返回统一成 ip-api 的字段形状（纯函数）。认不出的原样返回。 */
+const normalizeGeo = (raw) => {
+  if (!raw || typeof raw !== 'object') return raw;
+  if ('success' in raw && 'country_code' in raw) {
+    // ipwho.is
+    const conn = raw.connection || {};
+    return {
+      status: raw.success ? 'success' : 'fail', message: raw.message || '', countryCode: raw.country_code || '', country: raw.country || '',
+      regionName: raw.region || '', city: raw.city || '', isp: conn.isp || conn.org || '',
+      hosting: raw.type === 'hosting' || conn.type === 'hosting', proxy: false,
+    };
+  }
+  if (!('countryCode' in raw) && 'country' in raw && 'org' in raw) {
+    // ipinfo.io（免费口径不带机房 / 代理标记）
+    return { status: 'success', message: '', countryCode: raw.country || '', country: raw.country || '', regionName: raw.region || '', city: raw.city || '', isp: raw.org || '', hosting: false, proxy: false };
+  }
+  return raw;
+};
+
+/**
+ * 归属查询（直连，不经任何代理）。先用 cfg.geoUrl，失败再依次试 cfg.geoFallbackUrls（查询服务限流或宕机时不让自检卡死）。
+ * 全部失败抛出最后一个错误。fetchImpl 可注入以便测试。
+ */
 async function lookupGeo(ip, cfg, { timeoutMs = 8000, fetchImpl } = {}) {
   const f = fetchImpl || fetch;
-  const url = cfg.geoUrl.replace('{ip}', encodeURIComponent(ip));
-  const res = await f(url, { signal: AbortSignal.timeout(timeoutMs) });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
+  const urls = [cfg.geoUrl, ...(Array.isArray(cfg.geoFallbackUrls) ? cfg.geoFallbackUrls : [])].filter(u => typeof u === 'string' && u.includes('{ip}'));
+  let lastErr = new Error('没有可用的归属查询地址');
+  for (const template of urls) {
+    const url = template.replace('{ip}', encodeURIComponent(ip));
+    try {
+      const res = await f(url, { signal: AbortSignal.timeout(timeoutMs) });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return normalizeGeo(await res.json());
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr;
 }
 
 async function checkEgress(page, cfg, { fetchImpl, log } = {}) {
@@ -67,4 +98,4 @@ async function checkEgress(page, cfg, { fetchImpl, log } = {}) {
   return out;
 }
 
-module.exports = { judgeGeo, parseIp, egressIpInPage, lookupGeo, checkEgress };
+module.exports = { judgeGeo, parseIp, normalizeGeo, egressIpInPage, lookupGeo, checkEgress };

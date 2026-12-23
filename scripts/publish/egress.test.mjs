@@ -53,3 +53,25 @@ test('归属查询把 IP 填进 geoUrl，并且不经代理（只用注入的 fe
   assert.equal(seen[0].hasSignal, true, '带超时信号');
   await assert.rejects(G.lookupGeo('1.2.3.4', { geoUrl: 'http://g/{ip}' }, { fetchImpl: async () => ({ ok: false, status: 503 }) }), /HTTP 503/);
 });
+
+test('归属查询：主地址失败时依次试备用地址，并把不同服务的返回统一成同一字段形状', async () => {
+  const seen = [];
+  const fetchImpl = async url => {
+    seen.push(url);
+    if (url.startsWith('http://g/')) return { ok: false, status: 412 };
+    if (url.startsWith('https://ipwho.is/')) return { ok: true, json: async () => ({ ip: '1.2.3.4', success: true, country_code: 'CN', country: '中国', region: '重庆', city: '重庆', type: 'isp', connection: { isp: '电信' } }) };
+    return { ok: true, json: async () => ({ ip: '1.2.3.4', country: 'CN', region: 'Chongqing', city: 'Chongqing', org: 'China Telecom' }) };
+  };
+  const cfg2 = { geoUrl: 'http://g/{ip}', geoFallbackUrls: ['https://ipwho.is/{ip}', 'https://ipinfo.io/{ip}/json'], requireCountry: 'CN' };
+  const geo = await G.lookupGeo('1.2.3.4', cfg2, { fetchImpl });
+  assert.deepEqual(seen, ['http://g/1.2.3.4', 'https://ipwho.is/1.2.3.4'], '主地址失败后只用到一个备用地址');
+  assert.equal(geo.countryCode, 'CN');
+  assert.equal(geo.hosting, false);
+  assert.match(geo.isp, /电信/);
+  const geo2 = await G.lookupGeo('1.2.3.4', { geoUrl: 'http://g/{ip}', geoFallbackUrls: ['https://ipinfo.io/{ip}/json'] }, { fetchImpl });
+  assert.equal(geo2.countryCode, 'CN');
+  assert.equal(geo2.isp, 'China Telecom');
+  const r = await G.checkEgress({ goto: async () => {}, evaluate: async () => '当前 IP：1.2.3.4' }, { probeUrls: ['https://x'], ...cfg2 }, { fetchImpl });
+  assert.equal(r.ok, true, '主地址被限流时备用地址能完成自检');
+  await assert.rejects(G.lookupGeo('1.2.3.4', { geoUrl: 'http://g/{ip}' }, { fetchImpl: async () => ({ ok: false, status: 412 }) }), /HTTP 412/);
+});

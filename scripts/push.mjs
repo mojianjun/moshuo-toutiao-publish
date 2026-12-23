@@ -61,7 +61,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { findRoot, isMain, loadConfig as loadTrackConfig, normalizeText, parseCliArgs } from './track.mjs';
@@ -133,6 +133,7 @@ export const DEFAULT_PUBLISH = Object.freeze({
   egress: Object.freeze({
     probeUrls: Object.freeze(['https://myip.ipip.net', 'https://4.ipw.cn']),
     geoUrl: 'http://ip-api.com/json/{ip}?fields=status,message,countryCode,country,regionName,city,isp,hosting,proxy',
+    geoFallbackUrls: Object.freeze(['https://ipwho.is/{ip}', 'https://ipinfo.io/{ip}/json']),
     requireCountry: 'CN',
   }),
 });
@@ -288,6 +289,11 @@ export function resolvePublishConfig(raw) {
     if (e.geoUrl !== undefined) {
       if (typeof e.geoUrl !== 'string' || !e.geoUrl.includes('{ip}')) fail('egress.geoUrl', '必须是含 {ip} 占位符的地址字符串');
       out.egress.geoUrl = e.geoUrl;
+    }
+    if (e.geoFallbackUrls !== undefined) {
+      const badFb = !Array.isArray(e.geoFallbackUrls) || e.geoFallbackUrls.some(u => typeof u !== 'string' || !u.includes('{ip}'));
+      if (badFb) fail('egress.geoFallbackUrls', '必须是含 {ip} 占位符的地址字符串数组（可以为空数组）');
+      out.egress.geoFallbackUrls = e.geoFallbackUrls.map(u => u.trim()).filter(Boolean);
     }
     if (e.requireCountry !== undefined) {
       if (typeof e.requireCountry !== 'string' || !/^[A-Za-z]{2}$/.test(e.requireCountry.trim())) fail('egress.requireCountry', '必须是两位国家代码，例如 "CN"');
@@ -456,6 +462,8 @@ export function manualTodo(entries) {
       if (e.exclusiveUnchecked !== true) todo.push(`「${e.title}」发布前取消勾选『头条首发』（声明后 72 小时内不能在其他平台发布）`);
     } else if (e.status === 'uncertain' || e.code === 'UNCERTAIN_LOCKED') {
       todo.push(`「${e.title}」结果不确定：立即到头条号后台核对草稿箱，确认后执行 node scripts/push.mjs resolve "${e.file}" --status <draft|none> --confirmed`);
+    } else if (e.code === 'SKIPPED_SCREEN_LOCKED') {
+      todo.push(`「${e.title}」电脑锁屏，本次没有入箱；解锁后重跑 node scripts/push.mjs "${e.file}" 补入箱`);
     }
   }
   return todo;
@@ -991,7 +999,29 @@ export function realDeps() {
     coverUia: o => runCoverUiaScript(o),
     wechatsync: args => runWechatsyncBin(args),
     platform: () => process.platform,
+    locked: () => detectScreenLocked(),
   };
+}
+
+/**
+ * 锁屏检测（Windows）：锁屏时输入桌面不可访问。锁屏状态下界面自动化全部失效（窗口激活不了、按键发不出去、页面不渲染），
+ * 2026-12-22、12-23 早上 07:30 的定时运行都因此在「未登录」上误判。非 Windows 一律返回没锁。
+ */
+export async function detectScreenLocked() {
+  if (process.platform !== 'win32') return false;
+  const ps = "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class L { [DllImport(\"user32.dll\")] public static extern IntPtr OpenInputDesktop(uint f, bool i, uint a); [DllImport(\"user32.dll\")] public static extern bool CloseDesktop(IntPtr h); }'; $d = [L]::OpenInputDesktop(0, $false, 256); if ($d -eq [IntPtr]::Zero) { 'locked' } else { [void][L]::CloseDesktop($d); 'unlocked' }";
+  return new Promise(resolve => {
+    try {
+      const child = spawn('powershell.exe', ['-NoProfile', '-Command', ps], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+      let out = '';
+      const timer = setTimeout(() => { child.kill(); resolve(false); }, 20000);
+      child.stdout.on('data', buf => { out += buf; });
+      child.on('error', () => { clearTimeout(timer); resolve(false); });
+      child.on('close', () => { clearTimeout(timer); resolve(out.trim() === 'locked'); });
+    } catch {
+      resolve(false);
+    }
+  });
 }
 
 const launchCfg = cfg => ({ chromePath: cfg.chromePath, profileDir: cfg.profileDir, headless: cfg.headless, windowSize: cfg.windowSize });
@@ -1239,6 +1269,15 @@ async function runUia({ ready, items, cfg, P, limits, st, err, d }) {
   }
   const interval = parseInterval(cfg.intervalSeconds);
   err(`可入箱 ${ready.length} 篇，方式 uia（普通 Chrome + 界面自动化，不经自动化调试协议）。先用持久化配置浏览器做只读预检（Profile：${cfg.profileDir}）`);
+  if (await d.locked()) {
+    // 锁屏：不启浏览器、不查登录态（页面不渲染会被误判成未登录并触发当天熔断）、不写账本，稿子原样保留
+    for (const e of ready) {
+      e.code = 'SKIPPED_SCREEN_LOCKED';
+      e.note = '电脑处于锁屏状态，界面自动化无法进行（窗口无法激活、页面不渲染）；本次不写入任何东西，解锁后重跑补入箱';
+    }
+    err('电脑处于锁屏状态，本批不入箱，稿子保留');
+    return;
+  }
   // 5. 登录态 → 6. 出口自检：只读，整批一次。做完立刻关浏览器：普通 Chrome 入箱要用同一个配置目录，两者不能同时开着。
   const { context, page } = await d.launch(launchCfg(cfg));
   let passed = false;

@@ -15,7 +15,7 @@ import {
   resolvePublishConfig, loadPublishConfig, publishPaths, articleKey, readRedline, redlinePathFor, realDeps, DEFAULT_PUBLISH,
   parseInterval, clipboardFiles, parseResultLine, interpretUiaResult, findDraftList, toEpochMs, verifyDraftInBox,
   parseJsonObject, interpretWechatsyncAuth, interpretWechatsyncSync,
-  draftCoverState, describeCoverState, chooseCoverFile, pythonCandidates, interpretCoverGen, interpretCoverUia,
+  draftCoverState, describeCoverState, chooseCoverFile, pythonCandidates, interpretCoverGen, interpretCoverUia, detectScreenLocked,
 } from './push.mjs';
 import { narrative } from './lib/text.mjs';
 
@@ -94,7 +94,7 @@ const exists = p => fs.existsSync(p);
  * coverUiaResults 是 uia-cover.ps1 逐次返回的 { code, stdout, stderr }（缺省 cover_set 且首发已取消）；
  * ws 是 wechatsync 的返回 { auth: […], sync: […] }，按调用顺序各取一个。不写就取「成功」的默认返回。platform 缺省报 win32。
  */
-function makeDeps({ loginOk = true, egressOk = true, results = [], uiaResults = [], verifyResults = [], coverResults = [], coverUiaResults = [], ws = {} } = {}) {
+function makeDeps({ loginOk = true, egressOk = true, results = [], uiaResults = [], verifyResults = [], coverResults = [], coverUiaResults = [], ws = {}, locked = false } = {}) {
   const log = { launch: 0, close: 0, checkLogin: 0, egress: 0, sleep: [], saveDraft: [], goto: [], uia: [], uiaFiles: [], verify: [], cover: [], coverUia: [], wechatsync: [] };
   const queue = [...results];
   const uiaQueue = [...uiaResults];
@@ -124,6 +124,7 @@ function makeDeps({ loginOk = true, egressOk = true, results = [], uiaResults = 
     egress: async () => { log.egress += 1; return egressOk ? { ok: true, ip: '113.248.246.23', reason: '出口 113.248.246.23：中国 重庆 重庆 电信' } : { ok: false, ip: '1.2.3.4', reason: '出口在 美国（洛杉矶 洛杉矶），不是 CN' }; },
     sleep: async ms => { log.sleep.push(ms); },
     platform: () => 'win32',
+    locked: async () => (locked === true),
     uia: async o => {
       log.uia.push(o);
       // 调脚本的那一刻临时正文文件应当已经写好
@@ -1124,6 +1125,37 @@ test('uia：脚本两次都超时（退出码 5），中间草稿箱预核对未
   assert.equal(S.dayStats(st, 'toutiao').consecutiveFailures, 1);
   assert.ok(exists(path.join(root, 'drafts', 'a.clipboard.txt')));
   assert.ok(!exists(publishPaths(loadPublishConfig(root)).lockFile), '锁已释放');
+});
+
+test('uia：电脑锁屏 → 全部 SKIPPED_SCREEN_LOCKED，退出码 3；不启浏览器、不查登录态、不调界面自动化、账本零记录、不触发熔断；待办提醒解锁后重跑', async () => {
+  const root = makeTrack('uia-locked', { publish: { adapter: 'uia' } });
+  const a = writeDraft(root, 'a');
+  const b = writeDraft(root, 'b');
+  const { deps, log } = makeDeps({ locked: true });
+  const r = await run([a, b, '--json'], capture().io, deps);
+  assert.equal(r.exitCode, 3);
+  assert.deepEqual(r.report.files.map(f => [f.status, f.code, f.cover]), [['skipped', 'SKIPPED_SCREEN_LOCKED', 'skipped'], ['skipped', 'SKIPPED_SCREEN_LOCKED', 'skipped']]);
+  assert.match(r.report.files[0].note, /锁屏状态.*界面自动化无法进行/);
+  assert.equal(r.report.todo.length, 2);
+  assert.match(r.report.todo[0], /电脑锁屏.*解锁后重跑 node scripts\/push\.mjs ".*a\.md" 补入箱/);
+  assert.equal(log.launch, 0, '锁屏时不启只读浏览器');
+  assert.equal(log.checkLogin, 0, '不查登录态，避免页面不渲染被误判成未登录');
+  assert.equal(log.uia.length, 0);
+  assert.equal(log.egress, 0);
+  const st = readLedger(root);
+  assert.equal(Object.keys(st.articles).length, 0, '账本零记录');
+  assert.equal(S.dayStats(st, 'toutiao').riskSignal, '', '不触发熔断');
+  assert.ok(!exists(publishPaths(loadPublishConfig(root)).lockFile), '没取锁');
+});
+
+test('锁屏检测：非 Windows 一律按没锁处理', async () => {
+  const saved = Object.getOwnPropertyDescriptor(process, 'platform');
+  Object.defineProperty(process, 'platform', { value: 'linux' });
+  try {
+    assert.equal(await detectScreenLocked(), false);
+  } finally {
+    Object.defineProperty(process, 'platform', saved);
+  }
 });
 
 test('uia：脚本第一次超时（退出码 5），草稿箱预核对已命中 → 不重跑，draft / UIA_SAVED_VERIFIED，退出码 0', async () => {
